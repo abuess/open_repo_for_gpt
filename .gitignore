@@ -14,3 +14,6 @@ __pycache__/
 
 # Локальные данные Claude Code
 .claude/
+
+# Учётные данные из tools/connect.py
+tools/out/
