@@ -1,7 +1,7 @@
 """Факты за последние семь завершённых дней."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -21,6 +21,7 @@ class MetricSummary:
     prev_mean: Decimal | None
     delta: Decimal | None
     missing_days: tuple[date, ...]
+    values: tuple[tuple[date, Decimal], ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,8 @@ def _metric(
     if min(len(current), len(previous)) >= MIN_COMPARABLE:
         assert mean is not None and prev_mean is not None
         delta = mean - prev_mean
-    return MetricSummary(name, len(current), mean, len(previous), prev_mean, delta, missing)
+    vals = tuple((d, v) for d in days if (v := values.get(d)) is not None)
+    return MetricSummary(name, len(current), mean, len(previous), prev_mean, delta, missing, vals)
 
 
 def _body(
@@ -154,6 +156,11 @@ def render_weekly(r: WeeklyReport, labels: dict[str, str]) -> str:
             continue
         label = labels.get(m.metric, m.metric)
         unit = " ч" if m.metric in ("sleep", "sleep_hours", "sleep_h") else ""
+        if m.coverage <= 2 and m.values:
+            # По одному-двум дням среднее вводит в заблуждение — показываем сами дни.
+            days = "; ".join(f"{d.day} {_MONTHS[d.month - 1]} — {_number(v)}{unit}" for d, v in m.values)
+            lines.append(f"{label}: только {days}. Других данных за неделю нет.")
+            continue
         average = "нет данных" if m.mean is None else f"{_number(m.mean)}{unit} в среднем"
         line = f"{label}: {average}, покрытие {m.coverage}/7"
         if m.missing_days:
@@ -178,6 +185,8 @@ def render_weekly(r: WeeklyReport, labels: dict[str, str]) -> str:
         lines.append(waist + ".")
     if empty:
         lines.append("Нет данных за неделю: " + ", ".join(empty) + ".")
+    if all(m.delta is None for m in r.metrics if m.coverage) and any(m.coverage for m in r.metrics):
+        lines.append("Для сравнения с прошлой неделей пока мало данных.")
     t = r.training
     if t.planned == 0:
         lines.append("Зал: на неделе не было запланированных тренировок.")

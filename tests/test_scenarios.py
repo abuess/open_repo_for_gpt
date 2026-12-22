@@ -504,3 +504,152 @@ async def test_garmin_privacy_shown_before_first_read(sims):
     assert calls == [] and ("данн" in texts(outs).lower())
     await sim.press("Понятно, читать")
     assert calls == ["refresh"]
+
+
+# ---------------------------------------------------------------------------- исправления после ревью GPT
+
+
+async def test_delete_requires_server_confirmation(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("вес 85,6")
+    # Подделанная или старая кнопка без серверного подтверждения ничего не удаляет
+    for data in ("del:yes", "del:yes:deadbeef", "del:ask2:xyz"):
+        await sim.callback(data)
+        assert "удалил" not in sim.last().text.lower() or "ничего не удалил" in sim.last().text.lower()
+        assert "Журнал удалён" not in sim.last().text
+    assert await count(Checkin) >= 1
+    await sim.callback("del:ask")
+    _, step2 = sim.find_button("Да, удалить")
+    await sim.callback("del:cancel")
+    await sim.callback(step2)  # после отмены старая кнопка не работает
+    assert "устарело" in sim.last().text
+    await sim.say("удали все мои данные")
+    await sim.press("Да, удалить")
+    await sim.press("Удалить навсегда")
+    assert "Журнал удалён" in sim.last().text
+
+
+async def test_malformed_callbacks_do_not_crash(sims):
+    sim = await sims(at(WED, "12:00"))
+    for data in ("sc", "sc:physical:x", "fu:xyz:1", "fu:done", "act:1", "set:rem:evil", "set:delivery:max",
+                 "fix:meas", "rm:meas:abc", "gsave:not-a-uuid", "gcancel:zzz", "plan:set", ":::"):
+        await sim.callback(data)
+        assert sim.last().text  # ответ есть, исключения нет
+    async with session_scope() as s:
+        assert "evil" not in (await repo.get_pref(s, "reminders") or {})
+        assert await repo.get_pref(s, "delivery_mode") == "on"
+
+
+async def test_garmin_cancel_and_disable_block_old_confirmation(sims):
+    writer = FakeWriter()
+    sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
+    sid = await _gym_session(sim)
+    await sim.callback(f"gprev:{sid}")
+    _, save1 = sim.find_button("Сохранить в Garmin")
+    await sim.press("Не надо")
+    await sim.callback(save1)
+    assert writer.created == []
+    # Новый предпросмотр отменяет старый; выключение записи блокирует свежий
+    await sim.callback(f"gprev:{sid}")
+    _, save2 = sim.find_button("Сохранить в Garmin")
+    await sim.callback(f"gprev:{sid}")
+    _, save3 = sim.find_button("Сохранить в Garmin")
+    await sim.callback(save2)
+    assert "уже использовано или отменено" in sim.last().text
+    async with session_scope() as s:
+        await repo.set_pref(s, "garmin_write_enabled", False)
+    await sim.callback(save3)
+    assert "выключено" in sim.last().text and writer.created == []
+
+
+async def test_unknown_writer_status_is_not_success(sims):
+    class Odd(FakeWriter):
+        async def create(self, payload: dict[str, Any]) -> dict[str, Any]:
+            self.created.append(payload)
+            return {"status": "pending"}
+
+    writer = Odd()
+    sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
+    sid = await _gym_session(sim)
+    await sim.callback(f"gprev:{sid}")
+    await sim.press("Сохранить в Garmin")
+    assert "не подтвердил" in sim.last().text
+    async with session_scope() as s:
+        assert (await s.execute(select(Confirmation.status))).scalar_one() == "unknown"
+
+
+async def test_finish_twice_creates_one_session(sims):
+    sim = await sims(at(WED, "09:30"))
+    await _gym_session(sim)
+    await sim.press("Начал")
+    await sim.callback("gym:finish")
+    await sim.callback("gym:finish")
+    await sim.say("закончил")
+    assert await count(TrainingSession, TrainingSession.status == "done") == 1
+
+
+async def test_skip_survives_next_message(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("сегодня в зал не пойду, завал на работе")
+    sim.wait(30)
+    await sim.say("Оценки 8 8 8 8 2")
+    async with session_scope() as s:
+        plan = (await s.execute(select(DailyPlan).where(DailyPlan.is_current.is_(True)))).scalar_one()
+    assert not plan.mode.startswith("gym")
+
+
+async def test_clarify_dumbbells_is_not_body_weight(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("70")
+    await sim.say("это гантели")
+    from app.storage.models import Measurement
+    assert await count(Measurement) == 0
+
+
+async def test_yesterday_food_and_scores_without_reply(sims):
+    sim = await sims(at(WED, "12:00"))
+    outs = await sim.say("вчера съел 2100 ккал и 140 белка")
+    assert texts(outs).strip()
+    async with session_scope() as s:
+        snap = (await s.execute(select(FoodSnapshot))).scalar_one()
+    assert snap.local_date == TUE
+    outs = await sim.say("вчерашние оценки 5 5 5 5 5")
+    assert texts(outs).strip()
+
+
+async def test_reminder_time_change_applies_without_restart(sims):
+    sim = await sims(at(WED, "09:15"))
+    async with session_scope() as s:
+        rem = dict(await repo.get_pref(s, "reminders"))
+        rem["briefing"] = dict(rem["briefing"], time="10:40")
+        await repo.set_pref(s, "reminders", rem)
+    assert ("briefing", "sent") not in await sim.jobs.catch_up()
+    sim.at("10:41")
+    assert ("briefing", "sent") in await sim.jobs.catch_up()
+    assert await sim.jobs.catch_up() == []  # слот уже занят — дубля нет
+
+
+async def test_unknown_delivery_mode_sends_nothing(sims):
+    sim = await sims(at(WED, "09:15"), delivery_mode="ON ")
+    assert await sim.job("briefing") == "delivery off"
+    assert sim.outbox_log == []
+
+
+async def test_server_error_on_send_is_unknown(sims):
+    from aiogram.exceptions import TelegramServerError
+    from aiogram.methods import SendMessage
+
+    sim = await sims(at(WED, "09:15"))
+    sim.fail_next_send = TelegramServerError(method=SendMessage(chat_id=1, text="x"), message="Bad Gateway")
+    assert await sim.job("briefing") == "unknown"
+    assert await sim.jobs.catch_up() == []
+
+
+async def test_pending_slot_is_freed_after_crash(sims):
+    from app.jobs import outbox
+
+    sim = await sims(at(WED, "09:15"))
+    async with session_scope() as s:
+        s.add(Outbox(owner_id=sim.owner_id, local_date=WED, event_type="briefing", slot="main", status="pending"))
+    await outbox.recover_after_restart()
+    assert ("briefing", "sent") in await sim.jobs.catch_up()

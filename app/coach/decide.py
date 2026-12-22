@@ -81,7 +81,7 @@ def decide(d: DayInputs) -> Decision:
         reasons.append(f"Body Battery утром {int(d.body_battery_morning)}")
 
     if not d.training_day:
-        if level == "high" and (d.physical or 10) <= 2:
+        if level == "high" and d.physical is not None and d.physical <= 2:
             return Decision("rest", reasons + ["день без зала"])
         return Decision("walk", reasons + ["день без зала"], minutes=20 if level == "normal" else 15)
 
@@ -100,7 +100,9 @@ def decide(d: DayInputs) -> Decision:
     if level == "moderate" or d.pain:
         if d.pain:
             reasons.append("есть дискомфорт — только движения без боли")
-        return Decision("gym_light", reasons, minutes=min(minutes, 45), intensity="light")
+        # Сил 4/10 и меньше: лёгкий зал только предварительно — решаем ближе к вечеру
+        low = d.physical is not None and d.physical <= 4
+        return Decision("gym_light", reasons, minutes=min(minutes, 45), intensity="light", tentative=low)
     if minutes < 45:
         return Decision("gym_short", reasons + [f"есть {minutes} минут"], minutes=minutes, intensity="short")
     return Decision("gym", reasons, minutes=minutes, intensity="normal")

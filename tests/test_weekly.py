@@ -82,7 +82,9 @@ def test_empty_and_month_boundary():
     assert "Нет данных за неделю: Шаги." in text
     assert "не было запланированных" in text
     one = build_weekly(date(2027, 1, 4), {"steps": {date(2027, 1, 2): D(5000)}}, [], [], [])
-    assert "28, 29, 30, 31 дек, 1, 3 янв" in render_weekly(one, {"steps": "Шаги"})
+    assert "Шаги: только 2 янв — 5000. Других данных за неделю нет." in render_weekly(one, {"steps": "Шаги"})
+    three = build_weekly(date(2027, 1, 4), {"steps": {date(2027, 1, d): D(5000) for d in (1, 2, 3)}}, [], [], [])
+    assert "28, 29, 30, 31 дек" in render_weekly(three, {"steps": "Шаги"})
 
 
 def test_body_by_day_and_older_waist():

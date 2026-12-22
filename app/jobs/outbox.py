@@ -9,8 +9,13 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Awaitable, Callable
 
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
-from sqlalchemy import select, update
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.domain import clock
@@ -57,9 +62,9 @@ async def mark(oid: int, status: str, **fields: Any) -> None:
 
 
 async def deliver(claimed: Claimed, reply: Any, sender: Sender, mode: str) -> str:
-    """mode: off — ничего не делать; log — только записать текст; on — отправить."""
+    """mode: on — отправить; log — только записать текст; всё остальное — ничего не делать."""
     text = getattr(reply, "text", "") or ""
-    if mode == "off":
+    if mode not in ("on", "log"):
         await mark(claimed.id, "skipped", text=text, error="delivery off")
         return "skipped"
     if mode == "log":
@@ -72,22 +77,30 @@ async def deliver(claimed: Claimed, reply: Any, sender: Sender, mode: str) -> st
     except TelegramRetryAfter as e:
         await mark(claimed.id, "failed", error=f"retry after {e.retry_after}")
         return "failed"
-    except TelegramNetworkError as e:
+    except (TelegramNetworkError, TelegramServerError) as e:
         # Запрос мог дойти: повторять вслепую нельзя.
         await mark(claimed.id, "unknown", error=type(e).__name__)
         return "unknown"
     except TelegramAPIError as e:
-        await mark(claimed.id, "failed", error=str(e)[:300])
+        await mark(claimed.id, "failed", error=f"{type(e).__name__}: {getattr(e, 'message', '')}"[:300])
         return "failed"
+    except Exception as e:  # noqa: BLE001 — неизвестная ошибка: ушло ли сообщение, неясно
+        await mark(claimed.id, "unknown", error=type(e).__name__)
+        log.exception("outbox send failed")
+        return "unknown"
     claimed.message_id = mid
     await mark(claimed.id, "sent", telegram_message_id=mid, sent_at=datetime.now(clock.TZ))
     return "sent"
 
 
 async def recover_after_restart() -> int:
-    """Сообщения в статусе sending после падения — неизвестно, ушли ли. Помечаем unknown."""
+    """После падения:
+    - sending — неизвестно, ушло ли сообщение: помечаем unknown и не повторяем;
+    - pending — до отправки дело не дошло: освобождаем слот, чтобы задача собралась заново,
+      если её окно ещё открыто."""
     async with session_scope() as s:
         res = await s.execute(update(Outbox).where(Outbox.status == "sending").values(status="unknown"))
+        await s.execute(delete(Outbox).where(Outbox.status == "pending"))
         return res.rowcount or 0
 
 

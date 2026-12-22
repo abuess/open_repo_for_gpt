@@ -20,30 +20,42 @@ from app.telegram.bot import build_dispatcher, make_bot, send_reply, set_command
 log = logging.getLogger("coach")
 
 _SECRET_PATTERNS = [
-    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),  # токен Telegram-бота
+    # токен Telegram-бота, в том числе внутри URL вида /bot123456:AA…/getUpdates
+    re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{10,}"),
     re.compile(r'(?i)("?(?:access|refresh|id)_token"?\s*[:=]\s*"?)[^"\s,}]+'),
     re.compile(r"(?i)(code=)[^&\s]+"),
 ]
 
 
+def redact(text: str) -> str:
+    for p in _SECRET_PATTERNS:
+        text = p.sub(lambda m: (m.group(1) if m.groups() else "") + "***", text)
+    return text
+
+
 class RedactSecrets(logging.Filter):
-    """Маскирует токены в любых сообщениях журнала, включая чужие библиотеки."""
+    """Маскирует токены в тексте сообщения журнала, включая чужие библиотеки."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        red = msg
-        for p in _SECRET_PATTERNS:
-            red = p.sub(lambda m: (m.group(1) if m.groups() else "") + "***", red)
+        red = redact(msg)
         if red != msg:
             record.msg, record.args = red, None
         return True
 
 
+class RedactingFormatter(logging.Formatter):
+    """Маскирует уже собранную строку целиком — вместе с traceback и текстом исключений."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
+
+
 def setup_logging() -> None:
     handler = logging.StreamHandler()
     handler.addFilter(RedactSecrets())
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(logging.INFO)
@@ -67,8 +79,15 @@ async def seed_prefs(settings: Settings) -> None:
                     await repo.set_pref(s, key, False)
             elif stored is None:
                 await repo.set_pref(s, key, True)
-        if await s.get(Preference, "delivery_mode") is None and settings.delivery_mode in ("off", "log", "on"):
-            await repo.set_pref(s, "delivery_mode", settings.delivery_mode)
+        # Рассылка: значение из .env — тоже потолок (off < log < on).
+        rank = {"off": 0, "log": 1, "on": 2}
+        env_mode = settings.delivery_mode if settings.delivery_mode in rank else "off"
+        stored = await s.get(Preference, "delivery_mode")
+        cur = stored.value.get("v") if stored is not None else None
+        if cur not in rank:
+            await repo.set_pref(s, "delivery_mode", env_mode)
+        elif rank[cur] > rank[env_mode]:
+            await repo.set_pref(s, "delivery_mode", env_mode)
 
 
 async def import_bootstrap(settings: Settings) -> str:
@@ -115,9 +134,7 @@ async def run() -> None:
         return await send_reply(bot, chat_id, reply)  # type: ignore[arg-type]
 
     jobs = Jobs(coach, settings.owner_telegram_id, sender)
-    async with session_scope() as s:
-        reminders = await repo.get_pref(s, "reminders") or repo.DEFAULT_PREFS["reminders"]
-    jobs.start(reminders)
+    jobs.start()
     try:
         caught = await jobs.catch_up()
         if caught:
@@ -138,17 +155,38 @@ async def run() -> None:
         except NotImplementedError:  # Windows
             pass
 
+    # handle_as_tasks=False: update обрабатываются по очереди, а смещение getUpdates сдвигается
+    # только после обработки. Падение посреди обработки не теряет сообщение — Telegram пришлёт его снова.
     polling = asyncio.create_task(
-        dp.start_polling(bot, allowed_updates=["message", "callback_query"], handle_signals=False)
+        dp.start_polling(bot, allowed_updates=["message", "callback_query"], handle_signals=False,
+                         handle_as_tasks=False)
     )
     log.info("бот запущен")
-    await asyncio.wait([polling, asyncio.create_task(stop.wait())], return_when=asyncio.FIRST_COMPLETED)
-    log.info("останавливаюсь")
-    if jobs.scheduler is not None:
-        jobs.scheduler.shutdown(wait=False)
-    await dp.stop_polling()
-    await parts.aclose()
-    await bot.session.close()
+    stopper = asyncio.create_task(stop.wait())
+    failure: BaseException | None = None
+    try:
+        await asyncio.wait([polling, stopper], return_when=asyncio.FIRST_COMPLETED)
+        if polling.done() and not polling.cancelled() and polling.exception() is not None:
+            failure = polling.exception()
+            log.error("polling остановился с ошибкой: %s", type(failure).__name__)
+    finally:
+        log.info("останавливаюсь")
+        stopper.cancel()
+        if jobs.scheduler is not None:
+            jobs.scheduler.shutdown(wait=False)
+        if not polling.done():
+            try:
+                await dp.stop_polling()
+            except RuntimeError:
+                pass
+            polling.cancel()
+        for closer in (parts.aclose, bot.session.close):
+            try:
+                await closer()
+            except Exception:
+                log.exception("ошибка при закрытии")
+    if failure is not None:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

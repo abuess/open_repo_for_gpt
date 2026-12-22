@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -70,21 +72,27 @@ class OwnerOnly(BaseMiddleware):
         return await handler(event, data)
 
 
+async def _send_message(bot: Bot, chat_id: int, text: str, markup: Any) -> Any:
+    """RetryAfter означает, что Telegram сообщение не принял, — один повтор после паузы безопасен."""
+    try:
+        return await bot.send_message(chat_id, text[:4096], reply_markup=markup)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(min(float(e.retry_after), 30.0))
+        return await bot.send_message(chat_id, text[:4096], reply_markup=markup)
+
+
 async def send_reply(bot: Bot, chat_id: int, reply: Reply, reply_to: int | None = None) -> int | None:
     """Отправка ответа на входящее сообщение. Возвращает message_id основного сообщения."""
     first_id = None
     if reply.text:
-        msg = await bot.send_message(
-            chat_id, reply.text[:4096], reply_markup=inline(reply.buttons) or MENU_KB,
-            reply_to_message_id=None,
-        )
+        msg = await _send_message(bot, chat_id, reply.text, inline(reply.buttons) or MENU_KB)
         first_id = msg.message_id
     if reply.document:
         name, blob = reply.document
         await bot.send_document(chat_id, BufferedInputFile(blob, filename=name))
     for extra in reply.extra:
         if extra and extra.text:
-            await bot.send_message(chat_id, extra.text[:4096], reply_markup=inline(extra.buttons) or MENU_KB)
+            await _send_message(bot, chat_id, extra.text, inline(extra.buttons) or MENU_KB)
     return first_id
 
 
@@ -130,7 +138,10 @@ def build_dispatcher(coach: Coach, owner_id: int) -> Dispatcher:
         )
 
     @router.message(F.voice | F.audio | F.video_note)
-    async def on_voice(message: Message, bot: Bot) -> None:
+    async def on_voice(message: Message, event_update: Update, bot: Bot) -> None:
+        async with session_scope() as s:
+            if not await _claim(s, event_update.update_id):
+                return
         await bot.send_message(message.chat.id, "Голосовые пока не понимаю — напиши текстом.", reply_markup=MENU_KB)
 
     @router.callback_query()

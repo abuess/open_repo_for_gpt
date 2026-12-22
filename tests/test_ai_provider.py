@@ -68,6 +68,9 @@ async def phrase(p, draft=DRAFT, facts=FACTS, history=None):
         ("Прогулка 35 минут.", False),
         ("Сон 6,4 ч.", False),
         ("Без чисел, просто погуляй.", True),
+        ("Цель — 0 шагов.", False),  # часть «10 000» не считается отдельным числом
+        ("Начни до 19:30.", False),  # время сверяется целиком
+        ("Начни до 19:00.", True),
     ],
 )
 def test_check_phrase_numbers(answer, ok):
@@ -260,10 +263,22 @@ async def test_db_budget(clean_db):
     from app.storage.db import session_scope
 
     b = prov.DbModelBudget(session_scope, daily_limit=2)
-    assert await b.allow()
+    assert await b.allow()  # allow() резервирует вызов
     await b.record(True)
+    assert await b.allow()
     await b.record(False, "timeout")
     assert not await b.allow()  # два вызова за сутки — лимит
+
+
+@pytest.mark.db
+async def test_db_budget_parallel_reservations_do_not_exceed_limit(clean_db):
+    import asyncio
+
+    from app.storage.db import session_scope
+
+    b = prov.DbModelBudget(session_scope, daily_limit=3)
+    results = await asyncio.gather(*(b.allow() for _ in range(8)))
+    assert sum(results) == 3
 
 
 @pytest.mark.db

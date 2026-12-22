@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -159,7 +160,24 @@ def error_for(code: str, status: int | None = None, param: str | None = None) ->
     return cls(code or (f"http_{status}" if status else ""), status, param)
 
 
+_SAFE_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _safe(value: Any) -> str | None:
+    """Код ошибки сервера попадает в журнал и БД, поэтому принимаем только «машинные» коды:
+    произвольный текст ответа может содержать токен или личные данные."""
+    if value is None or value == "":
+        return None
+    text = str(value)
+    return text if _SAFE_CODE.fullmatch(text) else "unrecognized_error"
+
+
 def _error_fields(payload: Any) -> tuple[str, str | None]:
+    code, param = _raw_error_fields(payload)
+    return _safe(code) or "", _safe(param)
+
+
+def _raw_error_fields(payload: Any) -> tuple[str, str | None]:
     """(code, param) из `{"error": {...}}`, `{"error": "code"}`, `{"code": ...}` или `{"detail": ...}`."""
     if not isinstance(payload, dict):
         return "", None
@@ -192,6 +210,20 @@ def _parse_dt(value: Any) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _fsync_dir(d: Path) -> None:
+    """После os.replace: сбросить на диск сам каталог, иначе при сбое питания может вернуться старый файл."""
+    try:
+        fd = os.open(d, os.O_RDONLY)
+    except OSError:  # pragma: no cover — Windows
+        return
+    try:
+        os.fsync(fd)
+    except OSError:  # pragma: no cover
+        pass
+    finally:
+        os.close(fd)
+
+
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     """Запись через временный файл в том же каталоге и os.replace; права 0600."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +235,7 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        _fsync_dir(path.parent)
     except BaseException:
         try:
             os.unlink(tmp)

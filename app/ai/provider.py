@@ -67,7 +67,10 @@ class ModelProvider(Protocol):
 
 # --- Проверки --------------------------------------------------------------------------
 
-_NUM_RE = re.compile(r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?")
+_NUM_RE = re.compile(
+    r"(?P<time>\b\d{1,2}:\d{2}\b)"
+    r"|(?P<num>\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)"
+)
 
 
 def _to_decimal(s: str) -> Decimal | None:
@@ -78,39 +81,39 @@ def _to_decimal(s: str) -> Decimal | None:
         return None
 
 
-def _number_matches(text: str) -> list[tuple[Decimal, list[Decimal]]]:
-    """Числа текста: (значение, части). «10 000» → (10000, [10, 0]); «7,5» → (7.5, [])."""
-    out: list[tuple[Decimal, list[Decimal]]] = []
+def _tokens(text: str) -> list[str]:
+    """Числа текста как целые токены: время «09:30» → t:9:30, «10 000» → n:10000, «6,5» → n:6.5.
+    Части сгруппированных чисел и времени отдельными числами не считаются: иначе подмена
+    «10 000» на «0» или «09:30» на «09:10» прошла бы проверку."""
+    out: list[str] = []
     for m in _NUM_RE.finditer(text or ""):
-        raw = m.group(0)
-        d = _to_decimal(raw)
-        if d is None:
+        if m.group("time"):
+            hh, mm = m.group("time").split(":")
+            out.append(f"t:{int(hh)}:{mm}")
             continue
-        parts: list[Decimal] = []
-        if any(ch in raw for ch in " \u00a0\u202f"):
-            parts = [p for p in (_to_decimal(x) for x in re.split(r"[ \u00a0\u202f]", raw)) if p is not None]
-        out.append((d, parts))
+        d = _to_decimal(m.group("num"))
+        if d is not None:
+            out.append("n:" + format(d.normalize(), "f"))
     return out
 
 
-def numbers_in(text: str) -> set[Decimal]:
-    """Все числа текста вместе с частями сгруппированных («10 000» даёт 10000, 10 и 0)."""
-    out: set[Decimal] = set()
-    for whole, parts in _number_matches(text):
-        out.add(whole)
-        out.update(parts)
-    return out
+def numbers_in(text: str) -> set[str]:
+    return set(_tokens(text))
 
 
-def numbers_in_facts(value: Any) -> set[Decimal]:
-    out: set[Decimal] = set()
+def _num_token(d: Decimal) -> str:
+    return "n:" + format(d.normalize(), "f")
+
+
+def numbers_in_facts(value: Any) -> set[str]:
+    out: set[str] = set()
     if isinstance(value, bool) or value is None:
         return out
     if isinstance(value, (int, Decimal)):
-        out.add(Decimal(value))
+        out.add(_num_token(Decimal(value)))
     elif isinstance(value, float):
-        out.add(Decimal(str(value)))
-        out.add(Decimal(str(round(value, 1))))
+        out.add(_num_token(Decimal(str(value))))
+        out.add(_num_token(Decimal(str(round(value, 1)))))
     elif isinstance(value, str):
         out |= numbers_in(value)
     elif isinstance(value, dict):
@@ -119,25 +122,23 @@ def numbers_in_facts(value: Any) -> set[Decimal]:
     elif isinstance(value, (list, tuple, set)):
         for v in value:
             out |= numbers_in_facts(v)
-    elif isinstance(value, (date, datetime)):
-        out |= numbers_in(value.isoformat())
-        out |= {Decimal(value.day), Decimal(value.month), Decimal(value.year)}
+    elif isinstance(value, datetime):
+        out |= {_num_token(Decimal(value.day)), _num_token(Decimal(value.month)), _num_token(Decimal(value.year)),
+                f"t:{value.hour}:{value.minute:02d}"}
+    elif isinstance(value, date):
+        out |= {_num_token(Decimal(value.day)), _num_token(Decimal(value.month)), _num_token(Decimal(value.year))}
     else:
         out |= numbers_in(str(value))
     return out
 
 
 def check_phrase(answer: str, draft: str, facts: dict) -> str | None:
-    """Ответ модели, если все его числа есть в черновике или фактах и длина в норме."""
+    """Ответ модели, если каждое его число и время целиком есть в черновике или фактах."""
     answer = (answer or "").strip()
     if not answer or len(answer) > MAX_PHRASE_LEN:
         return None
     allowed = numbers_in(draft) | numbers_in_facts(facts)
-    unknown = [
-        whole
-        for whole, parts in _number_matches(answer)
-        if whole not in allowed and not (parts and all(p in allowed for p in parts))
-    ]
+    unknown = [t for t in _tokens(answer) if t not in allowed]
     if unknown:
         log.info("model phrase rejected: %d unknown numbers", len(unknown))
         return None
@@ -231,11 +232,14 @@ class MemoryBudget:
         if self.paused_until is not None and self.paused_until > self.now_fn():
             self.last_problem = _problem_of(self.pause_code)
             return False
-        return self.calls.get(self.today_fn(), 0) < self.daily_limit
+        d = self.today_fn()
+        if self.calls.get(d, 0) >= self.daily_limit:
+            return False
+        self.calls[d] = self.calls.get(d, 0) + 1  # резерв вызова
+        return True
 
     async def record(self, ok: bool, error_code: str = "") -> None:
         d = self.today_fn()
-        self.calls[d] = self.calls.get(d, 0) + 1
         if not ok:
             self.failures[d] = self.failures.get(d, 0) + 1
             self.last_error = error_code
@@ -276,21 +280,34 @@ class DbModelBudget:
             if paused is not None:
                 self.last_problem = _problem_of(paused.last_error or "")
                 return False
-            row = await s.get(ModelUsage, today)
-            calls = row.calls if row is not None else 0
-        return calls < self.daily_limit
+            # Атомарный резерв: два параллельных вызова не превысят лимит.
+            from sqlalchemy.dialects.postgresql import insert
+
+            stmt = (
+                insert(ModelUsage)
+                .values(local_date=today, calls=1, failures=0)
+                .on_conflict_do_update(
+                    index_elements=[ModelUsage.local_date],
+                    set_={"calls": ModelUsage.calls + 1},
+                    where=ModelUsage.calls < self.daily_limit,
+                )
+                .returning(ModelUsage.calls)
+            )
+            if self.daily_limit <= 0:
+                return False
+            reserved = (await s.execute(stmt)).scalar_one_or_none()
+        return reserved is not None
 
     async def record(self, ok: bool, error_code: str = "") -> None:
         from sqlalchemy.dialects.postgresql import insert
 
         from app.storage.models import ModelUsage
 
-        fail = 0 if ok else 1
-        values: dict[str, Any] = {"local_date": clock.local_date(), "calls": 1, "failures": fail}
-        update: dict[str, Any] = {
-            "calls": ModelUsage.calls + 1,
-            "failures": ModelUsage.failures + fail,
-        }
+        if ok:
+            return  # вызов уже учтён резервом в allow()
+        fail = 1
+        values: dict[str, Any] = {"local_date": clock.local_date(), "calls": 0, "failures": fail}
+        update: dict[str, Any] = {"failures": ModelUsage.failures + fail}
         if not ok:
             values["last_error"] = error_code[:80]
             update["last_error"] = error_code[:80]
@@ -379,7 +396,12 @@ class SiwcProvider:
         return slugs[0]
 
     async def _guarded(self, op: Callable[[str], Awaitable[T]]) -> T | None:
-        if not await self.budget.allow():
+        try:
+            allowed = await self.budget.allow()
+        except Exception as e:  # сбой учёта бюджета не ломает ответ: работаем по правилам
+            log.warning("model budget check failed: %s", type(e).__name__)
+            return None
+        if not allowed:
             return None
         try:
             result = await op(await self._model())

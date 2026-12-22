@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -58,6 +59,20 @@ def _parse_dt(value: Any) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _fsync_dir(d: Path) -> None:
+    """После os.replace: сбросить на диск сам каталог, иначе при сбое питания может вернуться старый файл."""
+    try:
+        fd = os.open(d, os.O_RDONLY)
+    except OSError:  # pragma: no cover — Windows
+        return
+    try:
+        os.fsync(fd)
+    except OSError:  # pragma: no cover
+        pass
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -68,6 +83,7 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        _fsync_dir(path.parent)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -161,16 +177,29 @@ class GarminTokenStore:
         }
         if data.get("resource"):
             form["resource"] = data["resource"]
-        endpoint = data.get("token_endpoint") or DEFAULT_TOKEN_ENDPOINT
+        endpoint = str(data.get("token_endpoint") or DEFAULT_TOKEN_ENDPOINT)
+        if not endpoint.startswith("https://"):
+            raise GarminAuthError("token_endpoint_not_https")
+        own = self._http is None
         http = self._http or httpx.AsyncClient(timeout=30.0)
+        try:
+            return await self._refresh_with(http, endpoint, form, data)
+        finally:
+            # Закрываем клиент только после записи нового refresh-токена: отмена или ошибка
+            # при закрытии не должны потерять уже выданный (и ротированный) токен.
+            if own:
+                try:
+                    await http.aclose()
+                except Exception:  # pragma: no cover
+                    pass
+
+    async def _refresh_with(self, http: httpx.AsyncClient, endpoint: str, form: dict[str, Any],
+                            data: dict[str, Any]) -> dict[str, Any]:
         try:
             resp = await http.post(endpoint, data=form, headers={"Accept": "application/json"}, timeout=30.0)
         except httpx.HTTPError as e:
             log.warning("garmin refresh failed: network %s", type(e).__name__)
             raise GarminAuthError("network") from None
-        finally:
-            if self._http is None:
-                await http.aclose()
         try:
             payload = resp.json()
         except ValueError:
@@ -180,6 +209,8 @@ class GarminTokenStore:
             if isinstance(payload, dict):
                 err = payload.get("error")
                 code = str(err.get("code", "") if isinstance(err, dict) else err or "")
+                if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code):
+                    code = "unrecognized_error" if code else ""
             log.warning("garmin refresh failed: code=%s status=%s", code or "-", resp.status_code)
             if code in REAUTH_CODES or resp.status_code == 401:
                 raise GarminReauthRequired(code or "unauthorized", resp.status_code)

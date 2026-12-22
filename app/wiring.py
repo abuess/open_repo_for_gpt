@@ -118,6 +118,7 @@ def build(settings: Settings) -> Parts:
     else:
         status["garmin"] = "выключен в .env"
 
-    coach = Coach(provider_factory=provider_factory, garmin_sync=garmin_sync, garmin_writer=garmin_writer)
+    coach = Coach(provider_factory=provider_factory, garmin_sync=garmin_sync, garmin_writer=garmin_writer,
+                  delivery_ceiling=settings.delivery_mode)
     log.info("сборка: %s", status)
     return Parts(coach, closers, status)

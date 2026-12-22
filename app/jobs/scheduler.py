@@ -1,7 +1,10 @@
 """Расписание инициатив бота (Europe/Moscow). Плановое время зала само рассылку не запускает.
 
+Раз в минуту проверяем, у каких напоминаний открыто окно (время из настроек + запас). Поэтому
+смена времени в настройках действует сразу, а после простоя работает та же проверка.
 Каждая задача: проверить режим доставки, паузу, тихие часы и условия → занять слот outbox
-вместе с изменением состояния → отправить. После простоя устаревший брифинг ночью не уходит.
+вместе с изменением состояния → ещё раз проверить паузу и тихие часы → отправить.
+Слот outbox уникален, поэтому повторная проверка дубль не шлёт.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ from typing import Any, Callable
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import select
 
 from app.coach import facts as F
@@ -20,7 +24,7 @@ from app.domain import clock
 from app.jobs import outbox
 from app.storage import repo
 from app.storage.db import session_scope
-from app.storage.models import TrainingSession
+from app.storage.models import Outbox, TrainingSession
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +36,6 @@ GRACE = {
     "pregym": timedelta(minutes=50),
     "sleep": timedelta(minutes=25),
 }
-WEEKDAYS = {"pregym": "mon,wed,fri"}
-WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 class Jobs:
@@ -47,20 +49,33 @@ class Jobs:
 
     # -------------------------------------------------------------- общие проверки
 
+    @staticmethod
+    def _blocked(prefs: dict[str, Any], now: datetime) -> str | None:
+        if (prefs.get("delivery_mode") or "off") not in ("on", "log"):
+            return "delivery off"
+        pause = prefs.get("pause_until")
+        if pause:
+            try:
+                if clock.local_date(now) <= date.fromisoformat(pause):
+                    return "paused"
+            except ValueError:
+                pass
+        if clock.is_quiet(now):
+            return "quiet hours"
+        return None
+
     async def _gate(self, kind: str, now: datetime) -> tuple[bool, str, dict[str, Any]]:
         async with session_scope() as s:
             prefs = await repo.all_prefs(s)
         mode = prefs.get("delivery_mode") or "off"
-        if mode == "off":
-            return False, "delivery off", prefs
         rem = (prefs.get("reminders") or {}).get(kind) or {}
+        if mode not in ("on", "log"):
+            return False, "delivery off", prefs
         if not rem.get("enabled"):
             return False, "disabled", prefs
-        pause = prefs.get("pause_until")
-        if pause and clock.local_date(now) <= date.fromisoformat(pause):
-            return False, "paused", prefs
-        if clock.is_quiet(now):
-            return False, "quiet hours", prefs
+        blocked = self._blocked(prefs, now)
+        if blocked:
+            return False, blocked, prefs
         planned = clock.at(clock.local_date(now), clock.parse_hhmm(rem.get("time", "09:15")))
         if now < planned - timedelta(minutes=2) or now > planned + GRACE.get(kind, timedelta(hours=1)):
             return False, "outside window", prefs
@@ -77,7 +92,15 @@ class Jobs:
         if prepared is None:
             return "nothing"
         claimed, reply = prepared
-        result = await outbox.deliver(claimed, reply, self.sender, why)
+        # Сборка могла занять время (Garmin, модель): пауза или тихие часы могли наступить.
+        async with session_scope() as s:
+            fresh = await repo.all_prefs(s)
+        late = max(now, clock.to_local(self.now_fn()))
+        blocked = self._blocked(fresh, late)
+        if blocked:
+            await outbox.mark(claimed.id, "skipped", error=blocked)
+            return blocked
+        result = await outbox.deliver(claimed, reply, self.sender, fresh.get("delivery_mode") or "off")
         if result == "sent" and reply.link and claimed.message_id:
             async with session_scope() as s:
                 entity, eid, d = reply.link
@@ -136,19 +159,22 @@ class Jobs:
 
     # -------------------------------------------------------------- запуск
 
-    def start(self, prefs_reminders: dict[str, Any]) -> AsyncIOScheduler:
+    def start(self, prefs_reminders: dict[str, Any] | None = None) -> AsyncIOScheduler:
         sch = AsyncIOScheduler(timezone=clock.TZ)
-        for kind, cfg in prefs_reminders.items():
-            t = clock.parse_hhmm(cfg.get("time", "09:15"))
-            trig = CronTrigger(hour=t.hour, minute=t.minute, day_of_week=WEEKDAYS.get(kind, "*"), timezone=clock.TZ)
-            sch.add_job(self.run, trig, args=[kind], id=kind, replace_existing=True,
-                        misfire_grace_time=int(GRACE.get(kind, timedelta(hours=1)).total_seconds()), coalesce=True)
+        sch.add_job(self.tick, IntervalTrigger(minutes=1, timezone=clock.TZ), id="tick",
+                    replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=50)
         # Garmin: обновление перед брифингом и днём; связывание ручных отчётов с появившимися записями
         sch.add_job(self.garmin_tick, CronTrigger(hour="8,13,18,22", minute=50, timezone=clock.TZ),
-                    id="garmin", replace_existing=True, coalesce=True)
+                    id="garmin", replace_existing=True, coalesce=True, max_instances=1)
         sch.start()
         self.scheduler = sch
         return sch
+
+    async def tick(self) -> None:
+        try:
+            await self.catch_up()
+        except Exception:
+            log.exception("scheduler tick failed")
 
     async def garmin_tick(self) -> None:
         if self.coach.garmin_sync is None:
@@ -170,12 +196,23 @@ class Jobs:
         now = clock.to_local(self.now_fn())
         async with session_scope() as s:
             rem = await repo.get_pref(s, "reminders") or {}
+            if not rem:
+                return out
+            done = set((await s.execute(
+                select(Outbox.event_type).where(Outbox.local_date == now.date(), Outbox.slot == "main")
+            )).scalars())
         for kind, cfg in rem.items():
-            if not cfg.get("enabled"):
+            if not cfg.get("enabled") or kind in done or not hasattr(self, f"_build_{kind}"):
                 continue
-            if kind in WEEKDAYS and WEEKDAY_KEYS[now.weekday()] not in WEEKDAYS[kind].split(","):
+            try:
+                planned = clock.at(now.date(), clock.parse_hhmm(cfg.get("time", "09:15")))
+            except (ValueError, TypeError):
+                log.warning("reminder %s: неверное время %r", kind, cfg.get("time"))
                 continue
-            planned = clock.at(now.date(), clock.parse_hhmm(cfg.get("time", "09:15")))
             if planned <= now <= planned + GRACE.get(kind, timedelta(hours=1)):
-                out.append((kind, await self.run(kind, now)))
+                try:
+                    out.append((kind, await self.run(kind, now)))
+                except Exception:
+                    log.exception("job %s failed", kind)
+                    out.append((kind, "error"))
         return out

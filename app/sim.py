@@ -191,7 +191,7 @@ class Sim:
         lines: list[str] = []
         for who, item in self.transcript:
             if who == "user":
-                lines.append(f"Дамир: {item}")
+                lines.append(f"Владелец: {item}")
             elif who == "clock":
                 lines.append(item)
             else:
