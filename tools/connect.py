@@ -190,7 +190,7 @@ class Callback:
     def wait(self, redirect: str) -> dict[str, str]:
         try:
             if not self.done.wait(WAIT_SECONDS):
-                print(f"Не дождались возврата из браузера за {WAIT_SECONDS // 60} минут.")
+                print(f"Не дождались возврата из браузера за {WAIT_SECONDS} с.")
                 print(LOOPBACK_HINT.format(redirect=redirect, port=self.port))
                 raise SystemExit(2)
         finally:
@@ -418,8 +418,10 @@ def connect_garmin(write: bool, target: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    global WAIT_SECONDS
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--scp-target", default="user@your-server", help="куда копировать: user@host")
+    common.add_argument("--wait", type=int, default=900, help="сколько секунд ждать возврата из браузера")
     ap = argparse.ArgumentParser(description="Подключение аккаунтов для telegram-coach")
     sub = ap.add_subparsers(dest="cmd", required=True)
     o = sub.add_parser("openai", parents=[common], help="Sign in with ChatGPT")
@@ -427,6 +429,7 @@ def main(argv: list[str] | None = None) -> None:
     g = sub.add_parser("garmin", parents=[common], help="Geekist (Garmin Connect)")
     g.add_argument("--write", action="store_true", help="запросить ещё и garmin:write")
     args = ap.parse_args(argv)
+    WAIT_SECONDS = max(30, args.wait)
     if args.cmd == "openai":
         connect_openai(args.host_id, args.scp_target)
     else:

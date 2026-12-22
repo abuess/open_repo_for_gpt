@@ -143,3 +143,38 @@ def test_activity_detail_shape():
     (a,) = normalize_activities({"activity": detail})
     assert a.activity_type == "running" and a.duration_s == 1200 and a.calories == 200
     assert a.local_date == date(2026, 12, 20)
+
+
+def _real_shape(name):
+    import json
+    from pathlib import Path
+    return json.loads((Path(__file__).parent / "fixtures" / "garmin" / "geekist_real_shape.json").read_text(encoding="utf-8"))[name]
+
+
+def test_geekist_daily_summary_nested_values():
+    from datetime import date
+    from decimal import Decimal
+    from app.garmin.normalize import normalize_daily
+    recs = {r.metric: r for r in normalize_daily(_real_shape("daily_summaries"), today=date(2026, 12, 23))}
+    assert recs["steps"].value == Decimal(6543)
+    assert recs["resting_hr"].value == Decimal(55)
+    assert recs["stress_avg"].value == Decimal(31)
+    assert recs["body_battery_max"].value == Decimal(72)
+    assert all(r.metric_date == date(2026, 12, 22) for r in recs.values())
+
+
+def test_geekist_stress_and_steps_history():
+    from datetime import date
+    from decimal import Decimal
+    from app.garmin.normalize import normalize_daily
+    stress = {r.metric: r for r in normalize_daily(_real_shape("stress_history"), today=date(2026, 12, 23))}
+    assert stress["stress_avg"].value == Decimal(28)
+    steps = {r.metric: r for r in normalize_daily(_real_shape("steps_history"), today=date(2026, 12, 23))}
+    assert steps["steps"].value == Decimal(9100)
+
+
+def test_geekist_empty_sleep_does_not_invent_values():
+    from datetime import date
+    from app.garmin.normalize import normalize_daily
+    recs = normalize_daily(_real_shape("sleep_history_empty"), today=date(2026, 12, 23))
+    assert all(r.value is None for r in recs if r.metric.startswith("sleep"))

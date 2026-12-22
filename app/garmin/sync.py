@@ -205,6 +205,9 @@ class _CategoryError(Exception):
     pass
 
 
+BACKFILL_DAYS = 28
+
+
 class GarminSync:
     def __init__(
         self,
@@ -219,8 +222,24 @@ class GarminSync:
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
     async def refresh_recent(self, days: int = 3, *, force: bool = False) -> SyncReport:
+        """Обновить последние дни. При первом подключении (данных Garmin в базе нет) —
+        сразу загрузить историю за BACKFILL_DAYS, чтобы сравнения и недельный разбор работали."""
         today = self.today_fn()
+        if not await self._has_data():
+            log.info("garmin: данных ещё нет — загружаю историю за %d дней", BACKFILL_DAYS)
+            return await self._run(today - timedelta(days=BACKFILL_DAYS - 1), today, force=True)
         return await self._run(today - timedelta(days=days - 1), today, force=force)
+
+    async def _has_data(self) -> bool:
+        from sqlalchemy import select
+
+        from app.storage.models import GarminActivity, MetricSample
+
+        async with self.session_factory() as s:
+            m = (await s.execute(select(MetricSample.id).where(MetricSample.source == "garmin").limit(1))).first()
+            if m is not None:
+                return True
+            return (await s.execute(select(GarminActivity.garmin_id).limit(1))).first() is not None
 
     async def backfill(self, days: int = 28, *, force: bool = True) -> SyncReport:
         today = self.today_fn()

@@ -66,16 +66,16 @@ NUMERIC_METRICS: dict[str, tuple[str, tuple[str, ...]]] = {
         "ms",
         ("hrvSummary.lastNightAvg", "lastNightAvg", "hrv_last_night", "avgOvernightHrv", "hrvLastNightAvg"),
     ),
-    "resting_hr": ("bpm", ("restingHeartRate", "resting_hr", "restingHr", "resting_heart_rate")),
+    "resting_hr": ("bpm", ("heartRate.restingValue", "restingHeartRate", "resting_hr", "restingHr", "resting_heart_rate")),
     "body_battery_morning": ("", ("bodyBatteryAtWakeTime", "body_battery_morning", "bodyBatteryWake")),
-    "body_battery_max": ("", ("bodyBatteryHighestValue", "body_battery_max", "bodyBatteryHighest")),
-    "stress_avg": ("", ("averageStressLevel", "stress_avg", "avgStressLevel", "averageStress")),
-    "steps": ("steps", ("totalSteps", "steps", "stepCount", "total_steps", "step_count")),
+    "body_battery_max": ("", ("bodyBattery.maxValue", "bodyBatteryHighestValue", "body_battery_max", "bodyBatteryHighest")),
+    "stress_avg": ("", ("stress.avgLevel", "values.overallStressLevel", "overallStressLevel", "averageStressLevel", "stress_avg", "avgStressLevel", "averageStress")),
+    "steps": ("steps", ("movement.steps.value", "totalSteps", "steps", "stepCount", "total_steps", "step_count")),
 }
 SLEEP_START_GMT = ("dailySleepDTO.sleepStartTimestampGMT", "sleepStartTimestampGMT", "sleep_start_gmt", "sleep_start")
 SLEEP_START_LOCAL = ("dailySleepDTO.sleepStartTimestampLocal", "sleepStartTimestampLocal", "sleep_start_local")
 HRV_STATUS = ("hrvSummary.status", "hrv_status", "hrvStatus")
-BB_MOST_RECENT = ("bodyBatteryMostRecentValue", "body_battery_most_recent")
+BB_MOST_RECENT = ("bodyBattery.latestValue", "bodyBatteryMostRecentValue", "body_battery_most_recent")
 
 # Ночные метрики: дата Garmin — день пробуждения, ночь к моменту синхронизации завершена.
 NIGHT_METRICS = frozenset({"sleep_seconds", "sleep_score", "sleep_start", "hrv_last_night", "hrv_status", "body_battery_morning"})
