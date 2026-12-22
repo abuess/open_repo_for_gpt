@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -34,6 +34,16 @@ class Settings(BaseSettings):
     paid_api_enabled: bool = Field(default=False, alias="PAID_API_ENABLED")
 
     garmin_mcp_url: str = Field(default="https://garmin.geekist.co/mcp", alias="GARMIN_MCP_URL")
+
+    @field_validator("owner_telegram_id", "model_daily_budget", "model_enabled", "garmin_enabled",
+                     "garmin_write_enabled", "paid_api_enabled", "delivery_mode", mode="before")
+    @classmethod
+    def _empty_is_default(cls, v: object, info: object) -> object:
+        """Пустая строка в .env (`OWNER_TELEGRAM_ID=`) означает «не задано», а не ошибку."""
+        if isinstance(v, str) and not v.strip():
+            defaults = {"owner_telegram_id": 0, "model_daily_budget": 30, "delivery_mode": "off"}
+            return defaults.get(getattr(info, "field_name", ""), False)
+        return v
 
     @property
     def openai_credentials_path(self) -> Path:

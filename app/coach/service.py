@@ -1433,7 +1433,9 @@ class Coach:
         except Exception as e:  # noqa: BLE001
             log.warning("garmin preview failed: %s", type(e).__name__)
             return Reply("Garmin не дал сделать предпросмотр. План в чате остаётся в силе.")
-        payload = {"spec": prev.spec, "token": prev.token, "session_id": session_id, "spec_source": spec}
+        payload = {"spec": prev.spec, "token": prev.token, "session_id": session_id, "spec_source": spec,
+                   "spec_param": getattr(prev, "spec_param", None), "token_param": getattr(prev, "token_param", None),
+                   "expires_at": prev.expires_at.isoformat() if getattr(prev, "expires_at", None) else None}
         h = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
         conf = Confirmation(kind="garmin_workout", payload_hash=h, payload=payload,
                             expires_at=min(prev.expires_at, c.now + timedelta(minutes=15)) if prev.expires_at else c.now + timedelta(minutes=15))
@@ -1470,6 +1472,9 @@ class Coach:
             return Reply("Ответ Garmin неясен. Не повторяю вслепую — проверю список тренировок при следующей синхронизации.")
         conf.result = dict(res) if isinstance(res, dict) else {"result": str(res)}
         status = conf.result.get("status") or conf.result.get("outcome") or "saved"
+        if status in ("failed", "not_confirmed"):
+            conf.status = "failed"
+            return Reply("Garmin не принял тренировку. План в чате остаётся в силе; повторно не отправляю.")
         if status in ("uncertain", "unknown"):
             conf.status = "unknown"
             return Reply("Garmin не подтвердил сохранение. Проверь в Garmin Connect, повторно не отправляю.")
