@@ -1,0 +1,4 @@
+# Скопировать в /etc/cron.d/telegram-coach (root, 0644).
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+50 3 * * * root /opt/telegram-coach/deploy/backup.sh >> /var/log/telegram-coach-backup.log 2>&1
