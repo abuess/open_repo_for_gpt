@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "date": "2026-12-21",
+      "sleep_seconds": 0,
+      "resting_hr": 50,
+      "steps": 0,
+      "stress_avg": 0
+    },
+    {
+      "date": "2026-12-20",
+      "steps": 7000,
+      "status": "partial"
+    }
+  ]
+}

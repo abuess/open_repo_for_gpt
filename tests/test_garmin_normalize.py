@@ -1,0 +1,145 @@
+"""Нормализация ответов Garmin на придуманных образцах (tests/fixtures/garmin)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from app.garmin.normalize import normalize_activities, normalize_daily
+
+FIX = Path(__file__).parent / "fixtures" / "garmin"
+TODAY = date(2026, 12, 22)
+
+
+def load(name: str):
+    return json.loads((FIX / name).read_text(encoding="utf-8"))
+
+
+def by_key(records):
+    return {(r.metric, r.metric_date.isoformat()): r for r in records}
+
+
+def test_daily_summaries_zero_is_not_missing():
+    recs = by_key(normalize_daily(load("daily_summaries.json"), today=TODAY))
+    steps0 = recs[("steps", "2026-12-20")]
+    assert steps0.value == Decimal(0) and steps0.completeness == "complete" and steps0.unit == "steps"
+    assert recs[("resting_hr", "2026-12-20")].value == 52
+    assert recs[("stress_avg", "2026-12-20")].value == 31
+    assert recs[("body_battery_max", "2026-12-20")].extra == {"most_recent": "20"}
+    assert recs[("body_battery_morning", "2026-12-20")].value == 74
+    assert recs[("steps", "2026-12-20")].observed_at == datetime(2026, 12, 20, 21, 10, tzinfo=timezone.utc)
+    # явный null — пропуск, а не ноль
+    stress_null = recs[("stress_avg", "2026-12-21")]
+    assert stress_null.value is None and stress_null.completeness == "missing"
+    # ключа нет — записи нет
+    assert ("sleep_seconds", "2026-12-20") not in recs
+
+
+def test_today_is_partial_for_day_metrics():
+    recs = by_key(normalize_daily(load("daily_summaries.json"), today=TODAY))
+    assert recs[("steps", "2026-12-22")].completeness == "partial"
+    assert recs[("stress_avg", "2026-12-22")].completeness == "partial"
+    assert recs[("resting_hr", "2026-12-22")].completeness == "partial"
+    assert recs[("body_battery_max", "2026-12-22")].completeness == "partial"
+    # утро сегодня уже прошло
+    assert recs[("body_battery_morning", "2026-12-22")].completeness == "complete"
+    assert recs[("steps", "2026-12-21")].completeness == "complete"
+    # вчерашние данные, пока «сегодня» было 21-е, были бы неполными
+    earlier = by_key(normalize_daily(load("daily_summaries.json"), today=date(2026, 12, 21)))
+    assert earlier[("steps", "2026-12-21")].completeness == "partial"
+
+
+def test_sleep_garmin_shape():
+    recs = by_key(normalize_daily(load("sleep.json"), today=TODAY))
+    d = "2026-12-22"
+    assert recs[("sleep_seconds", d)].value == 25200 and recs[("sleep_seconds", d)].unit == "s"
+    assert recs[("sleep_seconds", d)].completeness == "complete"  # ночь закончилась
+    assert recs[("sleep_score", d)].value == 81  # overall, а не remPercentage
+    start = recs[("sleep_start", d)]
+    assert start.value is None
+    assert start.extra["start_gmt"] == "2026-12-21T20:10:00+00:00"
+    assert start.extra["start_local"] == "2026-12-21T23:10:00"
+    assert recs[("hrv_last_night", d)].value == Decimal("48.0") and recs[("hrv_last_night", d)].unit == "ms"
+    assert recs[("hrv_status", d)].extra == {"status": "BALANCED"} and recs[("hrv_status", d)].value is None
+    assert recs[("resting_hr", d)].value == 53
+    # интервалы фаз сна не превращаются в метрики
+    assert all(r.metric_date.isoformat() == d for r in recs.values())
+
+
+def test_hrv_history():
+    recs = by_key(normalize_daily(load("hrv.json"), today=TODAY))
+    assert recs[("hrv_last_night", "2026-12-20")].value == 45
+    assert recs[("hrv_last_night", "2026-12-21")].completeness == "missing"
+    assert recs[("hrv_status", "2026-12-21")].extra == {"status": "NONE"}
+    assert recs[("hrv_last_night", "2026-12-22")].completeness == "complete"
+
+
+def test_flat_snake_case_and_explicit_partial():
+    recs = by_key(normalize_daily(load("flat_snake.json"), today=TODAY))
+    for m in ("sleep_seconds", "steps", "stress_avg"):
+        r = recs[(m, "2026-12-21")]
+        assert r.value == 0 and r.completeness == "complete"
+    assert recs[("resting_hr", "2026-12-21")].value == 50
+    assert recs[("steps", "2026-12-20")].completeness == "partial"  # status: partial
+
+
+def test_metric_series_form():
+    recs = by_key(normalize_daily(load("metric_series.json"), today=TODAY))
+    assert recs[("steps", "2026-12-21")].value == 9000
+    assert recs[("steps", "2026-12-22")].completeness == "partial"
+
+
+@pytest.mark.parametrize("flag", [{"isPartial": True}, {"incomplete": True}, {"status": "partial"}, {"complete": False}])
+def test_partial_flags(flag):
+    payload = {"calendarDate": "2026-12-10", "totalSteps": 5000, **flag}
+    (rec,) = normalize_daily(payload, today=TODAY)
+    assert rec.completeness == "partial"
+
+
+def test_partial_flag_inherited_from_parent():
+    payload = {"isPartial": True, "days": [{"calendarDate": "2026-12-10", "totalSteps": 1}]}
+    (rec,) = normalize_daily(payload, today=TODAY)
+    assert rec.completeness == "partial"
+
+
+def test_garbage_is_tolerated():
+    assert normalize_daily(None, today=TODAY) == []
+    assert normalize_daily("text", today=TODAY) == []
+    assert normalize_daily({"totalSteps": 100}, today=TODAY) == []  # без даты не угадываем
+    assert normalize_daily({"date": "2026-12-01", "steps": "много"}, today=TODAY) == []
+
+
+def test_activities_without_gps_and_device():
+    acts = {a.garmin_id: a for a in normalize_activities(load("activities.json"))}
+    a = acts["1234567890"]
+    assert a.activity_type == "strength_training" and a.name == "Силовая"
+    assert a.start_at == datetime(2026, 12, 21, 16, 5, tzinfo=timezone.utc)
+    assert a.local_date == date(2026, 12, 21)
+    assert a.duration_s == 3540 and a.calories == 310 and a.steps == 1200
+    fields = set(asdict(a))
+    assert fields == {"garmin_id", "activity_type", "name", "start_at", "local_date", "duration_s", "calories", "steps"}
+    assert "55.7" not in repr(a) and "3333333333" not in repr(a)
+    # локальная дата по startTimeLocal, а не по UTC
+    assert acts["1234567891"].local_date == date(2026, 12, 22)
+
+
+def test_activities_not_counted_as_daily_steps():
+    payload = {"calendarDate": "2026-12-21", "activities": load("activities.json")["activities"]}
+    assert normalize_daily(payload, today=TODAY) == []
+
+
+def test_activity_detail_shape():
+    detail = {
+        "activityId": 42,
+        "activityName": "Бег",
+        "activityTypeDTO": {"typeKey": "running"},
+        "summaryDTO": {"startTimeGMT": "2026-12-20T05:00:00.0", "duration": 1200.0, "calories": 200.0},
+    }
+    (a,) = normalize_activities({"activity": detail})
+    assert a.activity_type == "running" and a.duration_s == 1200 and a.calories == 200
+    assert a.local_date == date(2026, 12, 20)

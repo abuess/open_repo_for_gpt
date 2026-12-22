@@ -1,0 +1,31 @@
+{
+  "dailySleepDTO": {
+    "id": 1766347800000,
+    "calendarDate": "2026-12-22",
+    "sleepTimeSeconds": 25200,
+    "sleepStartTimestampGMT": 1797883800000,
+    "sleepStartTimestampLocal": 1797894600000,
+    "deepSleepSeconds": 5400,
+    "remSleepSeconds": 6000,
+    "sleepScores": {
+      "overall": {
+        "value": 81,
+        "qualifierKey": "GOOD"
+      },
+      "remPercentage": {
+        "value": 22
+      }
+    }
+  },
+  "sleepLevels": [
+    {
+      "startGMT": "2026-12-21T20:10:00.0",
+      "endGMT": "2026-12-21T21:00:00.0",
+      "activityLevel": 1.0
+    }
+  ],
+  "restingHeartRate": 53,
+  "avgOvernightHrv": 48.0,
+  "hrvStatus": "BALANCED",
+  "bodyBatteryChange": 60
+}

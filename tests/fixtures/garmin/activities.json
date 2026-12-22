@@ -1,0 +1,40 @@
+{
+  "activities": [
+    {
+      "activityId": 1234567890,
+      "activityName": "Силовая",
+      "activityType": {
+        "typeKey": "strength_training",
+        "typeId": 13
+      },
+      "startTimeLocal": "2026-12-21 19:05:00",
+      "startTimeGMT": "2026-12-21 16:05:00",
+      "duration": 3540.5,
+      "calories": 310,
+      "steps": 1200,
+      "startLatitude": 55.7,
+      "startLongitude": 37.6,
+      "deviceId": 3333333333,
+      "hasPolyline": false,
+      "ownerId": 99999
+    },
+    {
+      "activityId": 1234567891,
+      "activityName": "Прогулка",
+      "activityType": {
+        "typeKey": "walking"
+      },
+      "startTimeLocal": "2026-12-22 00:30:00",
+      "startTimeGMT": "2026-12-21 21:30:00",
+      "duration": 1800,
+      "calories": 95,
+      "steps": 2600,
+      "startLatitude": 55.7,
+      "startLongitude": 37.6,
+      "deviceId": 3333333333
+    }
+  ],
+  "pagination": {
+    "hasMore": false
+  }
+}
