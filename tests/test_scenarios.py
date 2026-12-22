@@ -699,3 +699,29 @@ async def test_garmin_save_refuses_cancelled_session(sims):
         (await s.get(TrainingSession, sid)).status = "cancelled"
     await sim.callback(save)
     assert writer.created == [] and "изменился" in sim.last().text
+
+
+def echo_provider(prefs: dict[str, Any]) -> Any:
+    class P:
+        async def phrase(self, **k: Any) -> str:
+            return "Нормально, Владелец. Как самочувствие?"
+
+    return P()
+
+
+async def test_free_text_uses_model_answer(sims):
+    sim = await sims(at(WED, "10:00"), Coach(provider_factory=echo_provider), model_enabled=True)
+    await sim.say("Как дела сейчас бро")
+    assert sim.last().text == "Нормально, Владелец. Как самочувствие?"
+    async with session_scope() as s:
+        turns = [t.text for t in await repo.recent_turns(s, 2)]
+    assert "Нормально, Владелец. Как самочувствие?" in turns
+
+
+async def test_free_text_model_down_keeps_history_clean(sims):
+    sim = await sims(at(WED, "10:00"), Coach(provider_factory=broken_provider), model_enabled=True)
+    await sim.say("Как дела сейчас бро")
+    assert "без модели" in sim.last().text
+    async with session_scope() as s:
+        turns = [t.text for t in await repo.recent_turns(s, 6)]
+    assert not any("Ответь коротко" in t for t in turns)

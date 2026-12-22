@@ -1008,16 +1008,26 @@ class Coach:
         return Reply(text, use_model=True)
 
     async def fallback(self, c: Ctx, text: str) -> Reply:
+        """Свободная реплика: отвечает модель, если включена; иначе подсказка по командам.
+        Черновик здесь — задание модели, поэтому в историю он не попадает (только ответ)."""
         if c.prefs.get("model_enabled") and self.provider_factory is not None:
-            reply = Reply(
-                "Ответь коротко на вопрос пользователя как тренер, опираясь только на факты. "
-                "Если для ответа не хватает данных, скажи, чего не хватает.",
-                use_model=True,
-                facts={"question": text, "profile": {k: c.profile.get(k) for k in ("kcal_target", "protein_g_target", "goal", "training_days", "training_time", "restrictions")}},
-            )
-            out = await self.finalize(c, reply)
-            if out.text != reply.text or not out.use_model:
-                return out
+            answer: str | None = None
+            try:
+                provider = self.provider_factory(c.prefs)
+                history = [(t.role, t.text) for t in await repo.recent_turns(c.s, 6)]
+                answer = await provider.phrase(
+                    instructions=str(c.profile.get("coach_instructions") or ""),
+                    facts={"question": text, "profile": {k: c.profile.get(k) for k in (
+                        "kcal_target", "protein_g_target", "goal", "training_days", "training_time", "restrictions")}},
+                    draft=("Ответь коротко на вопрос пользователя как тренер, опираясь только на факты. "
+                           "Если для ответа не хватает данных, скажи, чего не хватает."),
+                    history=history,
+                )
+            except Exception:  # модель никогда не ломает ответ
+                log.exception("model fallback failed")
+            if answer:
+                await repo.remember_turn(c.s, "coach", answer, c.today)
+                return Reply(answer)
         return Reply("Не уверен, что понял. " + T.NO_MODEL_MODE + "\n\n" + T.HELP)
 
     # ------------------------------------------------------------------ меню и команды
