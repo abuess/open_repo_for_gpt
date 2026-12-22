@@ -16,6 +16,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -161,6 +162,26 @@ def build_dispatcher(coach: Coach, owner_id: int) -> Dispatcher:
                     await repo.link_message(s, mid, entity, eid, d)
 
     dp.include_router(router)
+
+    @dp.errors()
+    async def on_error(event: ErrorEvent, bot: Bot) -> bool:
+        """aiogram ловит исключение сам и подтверждает update, поэтому без ответа сообщение
+        пропало бы молча. Транзакция откатилась — говорим владельцу повторить."""
+        log.error("update failed: %s", type(event.exception).__name__, exc_info=event.exception)
+        upd = event.update
+        chat_id = None
+        if upd.message is not None and upd.message.from_user and upd.message.from_user.id == owner_id:
+            chat_id = upd.message.chat.id
+        elif upd.callback_query is not None and upd.callback_query.from_user.id == owner_id:
+            chat_id = upd.callback_query.from_user.id
+        if chat_id is not None:
+            try:
+                await bot.send_message(chat_id, "Что-то пошло не так при обработке. Проверь «Сегодня» и, "
+                                                "если нужно, повтори сообщение.", reply_markup=MENU_KB)
+            except Exception:  # noqa: BLE001
+                log.warning("error notice not sent")
+        return True
+
     return dp
 
 

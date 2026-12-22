@@ -37,3 +37,10 @@ def test_token_in_traceback_is_masked():
     out = buf.getvalue()
     assert "Traceback" in out
     assert TOKEN not in out and "abc.def" not in out
+
+
+def test_python_repr_of_token_dict_is_masked():
+    lg, buf = _logger()
+    lg.info("payload %s", {"refresh_token": "r-secret-1", "client_secret": "c-secret-2"})
+    out = buf.getvalue()
+    assert "r-secret-1" not in out and "c-secret-2" not in out

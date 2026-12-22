@@ -653,3 +653,49 @@ async def test_pending_slot_is_freed_after_crash(sims):
         s.add(Outbox(owner_id=sim.owner_id, local_date=WED, event_type="briefing", slot="main", status="pending"))
     await outbox.recover_after_restart()
     assert ("briefing", "sent") in await sim.jobs.catch_up()
+
+
+async def test_handler_error_tells_owner_to_retry(sims):
+    class Boom(Coach):
+        async def handle_text(self, *a: Any, **k: Any) -> Any:
+            raise RuntimeError("db down")
+
+    sim = await sims(at(WED, "12:00"), Boom())
+    outs = await sim.say("вес 85")
+    assert "пошло не так" in texts(outs)
+
+
+async def test_briefing_keeps_agreed_plan(sims):
+    sim = await sims(at(WED, "08:00"))
+    await sim.say("иду в зал, есть 45 минут")  # план зала, договорённость agreed
+    async with session_scope() as s:
+        before = (await s.execute(select(DailyPlan).where(DailyPlan.is_current.is_(True)))).scalar_one()
+        s.add(MetricSample(metric="body_battery_morning", value=Decimal(10), metric_date=WED,
+                           source="garmin", completeness="complete"))
+    sim.at("09:15")
+    assert await sim.job("briefing") == "sent"
+    async with session_scope() as s:
+        after = (await s.execute(select(DailyPlan).where(DailyPlan.is_current.is_(True)))).scalar_one()
+    assert after.id == before.id
+
+
+async def test_stale_accept_button_does_not_accept_new_plan(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("Оценки 2 3 3 3 9")
+    _, old_accept = sim.find_button("Беру прогулку") if any(
+        "Беру прогулку" in labels([o]) for o in sim.outbox_log) else sim.find_button("Принято")
+    await sim.say("Сил уже 8, иду в зал")
+    await sim.callback(old_accept)
+    assert "изменился" in sim.last().text
+
+
+async def test_garmin_save_refuses_cancelled_session(sims):
+    writer = FakeWriter()
+    sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
+    sid = await _gym_session(sim)
+    await sim.callback(f"gprev:{sid}")
+    _, save = sim.find_button("Сохранить в Garmin")
+    async with session_scope() as s:
+        (await s.get(TrainingSession, sid)).status = "cancelled"
+    await sim.callback(save)
+    assert writer.created == [] and "изменился" in sim.last().text

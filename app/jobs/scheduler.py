@@ -92,14 +92,25 @@ class Jobs:
         if prepared is None:
             return "nothing"
         claimed, reply = prepared
-        # Сборка могла занять время (Garmin, модель): пауза или тихие часы могли наступить.
-        async with session_scope() as s:
-            fresh = await repo.all_prefs(s)
-        late = max(now, clock.to_local(self.now_fn()))
-        blocked = self._blocked(fresh, late)
-        if blocked:
-            await outbox.mark(claimed.id, "skipped", error=blocked)
-            return blocked
+        try:
+            # Сборка могла занять время (Garmin, модель): пауза, тихие часы или отключение могли наступить.
+            async with session_scope() as s:
+                fresh = await repo.all_prefs(s)
+            late = max(now, clock.to_local(self.now_fn()))
+            blocked = self._blocked(fresh, late)
+            if not ((fresh.get("reminders") or {}).get(kind) or {}).get("enabled"):
+                blocked = "disabled"
+            if blocked:
+                await outbox.mark(claimed.id, "skipped", error=blocked)
+                return blocked
+        except Exception:
+            # До отправки дело не дошло: слот закрываем как failed, чтобы он не висел в pending
+            log.exception("job %s: ошибка перед отправкой", kind)
+            try:
+                await outbox.mark(claimed.id, "failed", error="before send")
+            except Exception:
+                log.exception("job %s: не удалось отметить слот", kind)
+            return "failed"
         result = await outbox.deliver(claimed, reply, self.sender, fresh.get("delivery_mode") or "off")
         if result == "sent" and reply.link and claimed.message_id:
             async with session_scope() as s:

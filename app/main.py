@@ -23,7 +23,8 @@ _SECRET_PATTERNS = [
     # токен Telegram-бота, в том числе внутри URL вида /bot123456:AA…/getUpdates
     re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{10,}"),
-    re.compile(r'(?i)("?(?:access|refresh|id)_token"?\s*[:=]\s*"?)[^"\s,}]+'),
+    re.compile(r"""(?i)(["']?(?:access|refresh|id)_token["']?\s*[:=]\s*["']?)[^"'\s,}]+"""),
+    re.compile(r"""(?i)(["']?(?:client_secret|password|api_key)["']?\s*[:=]\s*["']?)[^"'\s,}]+"""),
     re.compile(r"(?i)(code=)[^&\s]+"),
 ]
 
@@ -84,8 +85,10 @@ async def seed_prefs(settings: Settings) -> None:
         env_mode = settings.delivery_mode if settings.delivery_mode in rank else "off"
         stored = await s.get(Preference, "delivery_mode")
         cur = stored.value.get("v") if stored is not None else None
-        if cur not in rank:
+        if stored is None:
             await repo.set_pref(s, "delivery_mode", env_mode)
+        elif cur not in rank:
+            await repo.set_pref(s, "delivery_mode", "off")  # повреждённое значение не включает рассылку
         elif rank[cur] > rank[env_mode]:
             await repo.set_pref(s, "delivery_mode", env_mode)
 

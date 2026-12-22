@@ -170,6 +170,13 @@ class Coach:
         await self._sync_main_commitment(c, plan, prev)
         return plan
 
+    async def _plan_agreed(self, c: Ctx, plan: DailyPlan) -> bool:
+        """Владелец уже согласился с этим планом — молча его не меняем."""
+        row = (await c.s.execute(
+            select(Commitment.id).where(Commitment.plan_id == plan.id, Commitment.status == "agreed").limit(1)
+        )).first()
+        return row is not None
+
     async def _sync_main_commitment(self, c: Ctx, plan: DailyPlan, prev: DailyPlan | None) -> None:
         kind = "gym" if plan.mode.startswith("gym") else ("walk" if plan.mode == "walk" else None)
         open_ = [x for x in await F.open_commitments(c.s, c.today) if x.kind in ("gym", "walk")]
@@ -214,7 +221,7 @@ class Coach:
         st = dict(await self.day_flags(c))
         st.update(flags)
         st["date"] = c.today.isoformat()
-        await repo.set_state(c.s, "day_flags", st, expires_at=clock.at(c.today, time(23, 59)))
+        await repo.set_state(c.s, "day_flags", st, expires_at=clock.at(c.today + timedelta(days=1), time(0, 0)))
 
     async def day_inputs(self, c: Ctx, **over: Any) -> DayInputs:
         cur = await F.current_checkin(c.s, c.today)
@@ -277,10 +284,10 @@ class Coach:
 
     def plan_buttons(self, plan: DailyPlan) -> list[list[tuple[str, str]]]:
         if plan.mode == "walk":
-            return [[_btn("Беру прогулку", "plan:accept"), _btn("Сегодня отдыхаю", "plan:set:rest")],
+            return [[_btn("Беру прогулку", f"plan:accept:{plan.id}"), _btn("Сегодня отдыхаю", "plan:set:rest")],
                     [_btn("Изменить план", "plan:change")]]
         if plan.mode == "rest":
-            return [[_btn("Принято", "plan:accept"), _btn("Изменить план", "plan:change")]]
+            return [[_btn("Принято", f"plan:accept:{plan.id}"), _btn("Изменить план", "plan:change")]]
         if plan.mode.startswith("gym"):
             return [[_btn("Иду в зал", "gym:go"), _btn("Изменить план", "plan:change")]]
         return []
@@ -317,8 +324,8 @@ class Coach:
         dec = decide(await self.day_inputs(c))
         if plan is None:
             plan = await self.save_plan(c, dec, "утренний план")
-        elif plan.reason != "изменено пользователем" and (
-                plan.mode != dec.mode or bool(plan.payload.get("tentative")) != dec.tentative):
+        elif (plan.reason != "изменено пользователем" and not await self._plan_agreed(c, plan)
+              and (plan.mode != dec.mode or bool(plan.payload.get("tentative")) != dec.tentative)):
             plan = await self.save_plan(c, dec, "новые данные к брифингу")
         head = self.plan_text(c, plan)
         lines.append(f"{name}, {head[0].lower()}{head[1:]}" if name else head)
@@ -602,7 +609,7 @@ class Coach:
         if not body.strip():
             body = "Записал."
         return await self.finalize(
-            c, Reply(body.strip(), buttons, link=("day", None, c.today), use_model=bool(plan_line),
+            c, Reply(body.strip(), buttons, link=("day", None, target), use_model=bool(plan_line),
                      facts={"date": c.today.isoformat()})
         )
 
@@ -1364,6 +1371,8 @@ class Coach:
         try:
             return await self._route_callback(c, parts)
         except (IndexError, ValueError, KeyError):
+            # Частично применённые изменения не сохраняем: кнопка либо целиком срабатывает, либо нет
+            await s.rollback()
             log.info("malformed callback %r", (data or "")[:20])
             return Reply("Кнопка устарела.")
 
@@ -1472,6 +1481,9 @@ class Coach:
         action = parts[1]
         plan = await F.current_plan(c.s, c.today)
         if action == "accept":
+            if len(parts) > 2 and (plan is None or plan.id != int(parts[2])):
+                return Reply("План с тех пор изменился — вот текущий.\n" + (self.plan_text(c, plan) if plan else ""),
+                             self.plan_buttons(plan) if plan else [])
             for cm in await F.open_commitments(c.s, c.today):
                 if cm.kind in ("walk", "gym"):
                     cm.status = "agreed"
@@ -1647,9 +1659,13 @@ class Coach:
     async def garmin_cancel(self, c: Ctx, conf_id: str) -> Reply:
         import uuid as _uuid
 
-        conf = await c.s.get(Confirmation, _uuid.UUID(conf_id))
+        conf = (await c.s.execute(
+            select(Confirmation).where(Confirmation.id == _uuid.UUID(conf_id)).with_for_update()
+        )).scalar_one_or_none()
         if conf is not None and conf.kind == "garmin_workout" and conf.status == "pending":
             conf.status = "cancelled"
+        elif conf is not None and conf.status in ("used", "sending", "unknown"):
+            return Reply("Эта тренировка уже отправлена в Garmin — отменить отсюда нельзя, проверь Garmin Connect.")
         return Reply("Хорошо, в Garmin не сохраняю. План в чате остаётся.")
 
     async def garmin_save(self, c: Ctx, conf_id: str) -> Reply:
@@ -1676,7 +1692,9 @@ class Coach:
         sess = (await c.s.execute(
             select(TrainingSession).where(TrainingSession.id == sid).with_for_update()
         )).scalar_one_or_none()
-        if (h != conf.payload_hash or sess is None or sess.planned != conf.payload.get("planned")
+        if (h != conf.payload_hash or sess is None or sess.status not in ("planned", "active")
+                or sess.local_date != clock.local_date(now)
+                or sess.planned != conf.payload.get("planned")
                 or workout_spec(sess.planned) != conf.payload.get("spec_source")):
             conf.status = "failed"
             return Reply("План изменился после предпросмотра — сделай новый.")
