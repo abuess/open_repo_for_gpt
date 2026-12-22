@@ -79,14 +79,43 @@ def knee_limited(restrictions: list[str]) -> bool:
     return any("колен" in r.lower() for r in restrictions or [])
 
 
-def allowed(ex: Exercise, restrictions: list[str]) -> bool:
+# Синонимы ключей из стартового файла (excluded_exercises) для упражнений каталога.
+ALIASES: dict[str, tuple[str, ...]] = {
+    "pull_up": ("assisted_pullup",),
+    "push_up": ("pushup",),
+}
+
+
+def excluded_keys(excluded: list[str] | None) -> set[str]:
+    out: set[str] = set()
+    for k in excluded or []:
+        k = str(k).strip()
+        out.add(k)
+        out.update(ALIASES.get(k, ()))
+    return out
+
+
+def allowed(ex: Exercise, restrictions: list[str], excluded: set[str] | None = None) -> bool:
+    if excluded and ex.key in excluded:
+        return False
     return not (ex.knee_load and knee_limited(restrictions))
 
 
-def build_session(template: str, minutes: int, intensity: str, restrictions: list[str]) -> SessionPlan:
-    """intensity: normal | light | short. Число упражнений зависит от времени."""
+def build_session(template: str, minutes: int, intensity: str, restrictions: list[str],
+                  excluded: list[str] | None = None) -> SessionPlan:
+    """intensity: normal | light | short. Число упражнений зависит от времени.
+    Исключённое упражнение заменяется первой допустимой заменой, иначе выпадает."""
     keys = TEMPLATES.get(template) or TEMPLATES["full_body"]
-    pool = [CATALOG[k] for k in keys if allowed(CATALOG[k], restrictions)]
+    banned = excluded_keys(excluded)
+    pool: list[Exercise] = []
+    for k in keys:
+        ex = CATALOG[k]
+        if not allowed(ex, restrictions, banned):
+            ex = next((CATALOG[s] for s in ex.swaps
+                       if allowed(CATALOG[s], restrictions, banned) and CATALOG[s] not in pool
+                       and s not in keys), None)
+        if ex is not None and ex not in pool:
+            pool.append(ex)
     if minutes <= 30:
         count = 3
     elif minutes <= 45:
@@ -112,13 +141,15 @@ def build_session(template: str, minutes: int, intensity: str, restrictions: lis
     return plan
 
 
-def swap_for(key: str, restrictions: list[str], exclude: set[str]) -> Exercise | None:
+def swap_for(key: str, restrictions: list[str], exclude: set[str],
+             excluded: list[str] | None = None) -> Exercise | None:
     ex = CATALOG.get(key)
     if ex is None:
         return None
+    banned = excluded_keys(excluded)
     for k in ex.swaps:
         alt = CATALOG[k]
-        if k not in exclude and allowed(alt, restrictions):
+        if k not in exclude and allowed(alt, restrictions, banned):
             return alt
     return None
 

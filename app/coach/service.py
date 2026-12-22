@@ -155,6 +155,7 @@ class Coach:
                 dec.minutes or payload["minutes_available"] or 60,
                 dec.intensity,
                 list(c.profile.get("restrictions") or []),
+                list(c.profile.get("excluded_exercises") or []),
             )
             payload["session"] = sess.as_payload()
         version = 1
@@ -1530,7 +1531,8 @@ class Coach:
             return Reply("Активного плана нет.")
         planned = dict(sess.planned)
         exs = list(planned.get("exercises", []))
-        alt = TR.swap_for(key, list(c.profile.get("restrictions") or []), set(exs))
+        alt = TR.swap_for(key, list(c.profile.get("restrictions") or []), set(exs),
+                         list(c.profile.get("excluded_exercises") or []))
         if alt is None or key not in exs:
             return Reply("Подходящей замены нет — пропусти это упражнение.")
         exs[exs.index(key)] = alt.key
