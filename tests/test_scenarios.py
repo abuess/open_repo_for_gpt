@@ -152,7 +152,7 @@ async def test_evening_skip_closes_gym_commitment(sims):
 
 
 async def test_restart_keeps_agreement(sims):
-    sim = await sims(at(TUE, "20:00"))
+    await sims(at(TUE, "20:00"))
     async with session_scope() as s:
         s.add(Commitment(due_date=TUE, kind="walk", text="прогулка 15 минут", status="agreed"))
     # «Рестарт»: новый тренер и диспетчер, та же база
