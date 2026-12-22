@@ -49,8 +49,10 @@ async def apply(s: AsyncSession, data: dict[str, Any], sha: str, today: date) ->
     prefs = data.get("preferences") or {}
     for key, value in prefs.items():
         if key == "reminders" and isinstance(value, dict):
-            current = await repo.get_pref(s, "reminders")
-            merged = {**(current or {}), **value} if not first_import else {**repo.DEFAULT_PREFS["reminders"], **value}
+            base = repo.DEFAULT_PREFS["reminders"] if first_import else (await repo.get_pref(s, "reminders") or {})
+            merged = {k: dict(v) for k, v in base.items()}
+            for kind, cfg in value.items():
+                merged[kind] = {**merged.get(kind, {}), **(cfg or {})}
             await repo.set_pref(s, "reminders", merged)
         elif first_import or await repo.get_pref(s, key) is None:
             await repo.set_pref(s, key, value)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, time, timedelta
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -20,7 +20,7 @@ from app.domain import clock
 from app.jobs import outbox
 from app.storage import repo
 from app.storage.db import session_scope
-from app.storage.models import Checkin, TrainingSession
+from app.storage.models import TrainingSession
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ GRACE = {
     "sleep": timedelta(minutes=25),
 }
 WEEKDAYS = {"pregym": "mon,wed,fri"}
+WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 class Jobs:
@@ -77,10 +78,10 @@ class Jobs:
             return "nothing"
         claimed, reply = prepared
         result = await outbox.deliver(claimed, reply, self.sender, why)
-        if result == "sent" and reply.link:
+        if result == "sent" and reply.link and claimed.message_id:
             async with session_scope() as s:
-                st = await outbox.slot_state(self.owner_id, now.date(), kind)
-                _ = st
+                entity, eid, d = reply.link
+                await repo.link_message(s, claimed.message_id, entity, eid, d)
         return result
 
     # -------------------------------------------------------------- построители сообщений
@@ -172,16 +173,9 @@ class Jobs:
         for kind, cfg in rem.items():
             if not cfg.get("enabled"):
                 continue
-            if kind in WEEKDAYS and now.strftime("%a").lower()[:3] not in WEEKDAYS[kind]:
+            if kind in WEEKDAYS and WEEKDAY_KEYS[now.weekday()] not in WEEKDAYS[kind].split(","):
                 continue
             planned = clock.at(now.date(), clock.parse_hhmm(cfg.get("time", "09:15")))
             if planned <= now <= planned + GRACE.get(kind, timedelta(hours=1)):
                 out.append((kind, await self.run(kind, now)))
         return out
-
-
-async def _noop(*_: Any) -> None:  # pragma: no cover
-    return None
-
-
-_ = (Checkin, Awaitable)

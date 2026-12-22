@@ -1,0 +1,500 @@
+"""Контрольные сценарии ТЗ (раздел 7) и диалог первого дня (раздел 1).
+
+Идут через настоящий диспетчер aiogram и тренера с поддельным Bot API (app/sim.py)
+на PostgreSQL. Запуск: `docker compose run --rm coach pytest` на сервере.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from sqlalchemy import func, select
+
+from app.coach.service import Coach
+from app.domain import clock
+from app.sim import STRANGER_ID, Sim
+from app.storage import repo
+from app.storage.db import session_scope
+from app.storage.models import (
+    Checkin,
+    Commitment,
+    Confirmation,
+    DailyPlan,
+    FoodSnapshot,
+    GarminActivity,
+    GarminSync,
+    InboundEvent,
+    MetricSample,
+    Outbox,
+    TrainingSession,
+)
+
+pytestmark = pytest.mark.db
+
+BOOTSTRAP = Path(__file__).resolve().parents[1] / "coach.bootstrap.example.yaml"
+TUE = date(2026, 12, 22)
+WED = date(2026, 12, 23)
+SUN = date(2026, 12, 27)
+
+
+def at(d: date, hhmm: str) -> datetime:
+    return clock.at(d, clock.parse_hhmm(hhmm))
+
+
+async def make_sim(start: datetime, coach: Coach | None = None, **prefs: Any) -> Sim:
+    sim = Sim(start, coach)
+    sim.__enter__()
+    assert await sim.load_bootstrap(BOOTSTRAP) == "imported"
+    async with session_scope() as s:
+        await repo.set_pref(s, "delivery_mode", "on")
+        await repo.set_pref(s, "onboarded", True)
+        await repo.set_pref(s, "privacy_shown", True)
+        for k, v in prefs.items():
+            await repo.set_pref(s, k, v)
+    return sim
+
+
+@pytest.fixture
+async def sims(clean_db):
+    made: list[Sim] = []
+
+    async def factory(start: datetime, coach: Coach | None = None, **prefs: Any) -> Sim:
+        sim = await make_sim(start, coach, **prefs)
+        made.append(sim)
+        return sim
+
+    yield factory
+    for sim in made:
+        sim.__exit__(None, None, None)
+
+
+async def count(model: Any, *where: Any) -> int:
+    async with session_scope() as s:
+        return (await s.execute(select(func.count()).select_from(model).where(*where))).scalar_one()
+
+
+def texts(outs: list[Any]) -> str:
+    return "\n".join(o.text for o in outs)
+
+
+def labels(outs: list[Any]) -> list[str]:
+    return [t for o in outs for row in o.buttons for t, _ in row]
+
+
+# ---------------------------------------------------------------------------- раздел 1
+
+
+async def test_day_one_dialog(sims):
+    sim = await sims(at(TUE, "20:00"))
+    # Вторник: договорились о прогулке на вечер
+    async with session_scope() as s:
+        s.add(Commitment(due_date=TUE, kind="walk", text="прогулка 15 минут", status="agreed"))
+
+    sim.at("09:15", days=1)
+    assert await sim.job("briefing") == "sent"
+    morning = sim.last()
+    assert "19:30" in morning.text
+    assert "Вчера по плану была прогулка" in morning.text
+    assert "физическая энергия" in morning.text.lower()
+    assert "Оценить по очереди" in labels([morning])
+
+    sim.wait(20)
+    outs = await sim.say("4 5 7 8 9. Спал 6 часов, вчера гулял минут 25. Сегодня на зал есть только полчаса.")
+    reply = texts(outs)
+    assert "Прогулку за вчера отметил" in reply
+    assert "4/10" in reply and "9/10" in reply
+    assert "прогулк" in reply.lower()
+    assert "2600" in reply and "170" in reply
+    assert "00:00" in reply and "23:30" in reply
+    assert "Беру прогулку" in labels(outs)
+
+    async with session_scope() as s:
+        walk = (await s.execute(select(Commitment).where(Commitment.due_date == TUE, Commitment.kind == "walk"))).scalar_one()
+        assert walk.status == "done"
+        morning_row = (await s.execute(select(Checkin).where(Checkin.local_date == WED, Checkin.kind == "morning"))).scalar_one()
+        assert (morning_row.physical, morning_row.work_stress, morning_row.sleep_hours) == (4, 9, Decimal("6"))
+
+    sim.at("19:10")
+    outs = await sim.say("Сил уже 7, чувствую себя нормально, иду в зал.")
+    reply = texts(outs)
+    assert "30 минут" in reply
+    assert "велосипед" in reply
+    assert "оставь 3 повтора в запасе" in reply
+    assert "Начал" in labels(outs)
+
+    async with session_scope() as s:
+        # утренние оценки не тронуты, вечернее уточнение — отдельной записью
+        morning_row = (await s.execute(select(Checkin).where(Checkin.local_date == WED, Checkin.kind == "morning",
+                                                             Checkin.superseded.is_(False)))).scalar_one()
+        assert morning_row.physical == 4
+        plans = (await s.execute(select(DailyPlan).where(DailyPlan.local_date == WED).order_by(DailyPlan.version))).scalars().all()
+        assert len(plans) >= 2 and plans[-1].is_current and plans[-1].mode.startswith("gym")
+        assert sum(p.is_current for p in plans) == 1
+
+
+async def test_evening_skip_closes_gym_commitment(sims):
+    sim = await sims(at(WED, "09:20"))
+    await sim.say("Оценки 6 6 7 7 4")
+    sim.at("18:00")
+    await sim.say("идти не буду")
+    async with session_scope() as s:
+        gym = (await s.execute(select(Commitment).where(Commitment.due_date == WED, Commitment.kind == "gym"))).scalars().all()
+        assert gym and all(c.status in ("cancelled", "moved") for c in gym)
+    # Завтра бот не спрашивает про зал
+    sim.at("09:15", days=1)
+    await sim.job("briefing")
+    assert "Вчера по плану был" not in sim.last().text or "зал" not in sim.last().text.split("Вчера")[1][:30]
+
+
+async def test_restart_keeps_agreement(sims):
+    sim = await sims(at(TUE, "20:00"))
+    async with session_scope() as s:
+        s.add(Commitment(due_date=TUE, kind="walk", text="прогулка 15 минут", status="agreed"))
+    # «Рестарт»: новый тренер и диспетчер, та же база
+    sim2 = Sim(at(WED, "09:15"))
+    with sim2:
+        assert await sim2.job("briefing") == "sent"
+        assert "Вчера по плану была прогулка" in sim2.last().text
+
+
+# ---------------------------------------------------------------------------- раздел 7
+
+
+async def test_stale_garmin_summary(sims):
+    sim = await sims(at(date(2026, 12, 22), "09:15"), garmin_enabled=True)
+    async with session_scope() as s:
+        s.add(GarminSync(category="daily", last_success_at=at(date(2026, 12, 19), "03:30"),
+                         last_complete_date=date(2026, 12, 18)))
+        s.add(MetricSample(metric="stress_avg", value=Decimal(41), metric_date=date(2026, 12, 18),
+                           source="garmin", completeness="complete"))
+        s.add(MetricSample(metric="stress_avg", value=Decimal(96), metric_date=date(2026, 12, 19),
+                           source="garmin", completeness="partial",
+                           observed_at=at(date(2026, 12, 19), "03:26")))
+        s.add(MetricSample(metric="sleep_seconds", value=Decimal(25200), metric_date=date(2026, 12, 18),
+                           source="garmin", completeness="complete"))
+    assert await sim.job("briefing") == "sent"
+    text = sim.last().text
+    assert "96" not in text
+    assert " 0 " not in text and "0 ч" not in text
+    assert "сколько спал" in text
+    assert "18 дек" in text or "18.12" in text
+
+
+async def test_scores_correction_and_duplicate_update(sims):
+    sim = await sims(at(WED, "09:15"))
+    await sim.job("briefing")
+    n_out = len(sim.outbox_log)
+    await sim.say("4 5 7 8 9", update_id=100)
+    assert len(sim.outbox_log) == n_out + 1
+    await sim.say("4 5 7 8 9", update_id=100)  # тот же update пришёл повторно
+    assert len(sim.outbox_log) == n_out + 1
+    assert await count(Checkin, Checkin.local_date == WED) == 1
+    assert await count(InboundEvent, InboundEvent.update_id == 100) == 1
+
+    outs = await sim.say("стресс всё-таки 7")
+    assert "7/10" in texts(outs) or "стресс" in texts(outs).lower()
+    async with session_scope() as s:
+        cur = (await s.execute(select(Checkin).where(Checkin.local_date == WED, Checkin.superseded.is_(False),
+                                                     Checkin.kind == "morning"))).scalar_one()
+        assert (cur.physical, cur.mental, cur.mood, cur.motivation, cur.work_stress) == (4, 5, 7, 8, 7)
+        old = (await s.execute(select(Checkin).where(Checkin.local_date == WED, Checkin.superseded.is_(True)))).scalars().all()
+        assert len(old) == 1 and old[0].work_stress == 9
+
+
+async def test_food_snapshot_replaces_previous(sims):
+    sim = await sims(at(WED, "15:00"))
+    outs = await sim.say("Пока 1450 ккал и 95 белка")
+    assert "1150" in texts(outs) and "75" in texts(outs)
+    sim.at("22:00")
+    outs = await sim.say("итого 1900 и 130")
+    reply = texts(outs)
+    assert "700" in reply and "40" in reply
+    assert "жир" not in reply.lower() or "неизвест" in reply.lower()
+    assert await count(FoodSnapshot, FoodSnapshot.local_date == WED, FoodSnapshot.superseded.is_(False)) == 1
+
+
+async def test_manual_walk_then_garmin_sync_no_duplicate(sims):
+    sim = await sims(at(TUE, "10:00"))
+    async with session_scope() as s:
+        s.add(Commitment(due_date=TUE, kind="walk", text="прогулка 15 минут", status="agreed"))
+    sim.at("21:00")
+    outs = await sim.say("погулял 40 минут")
+    assert "отметил" in texts(outs)
+    async with session_scope() as s:
+        s.add(GarminActivity(garmin_id="g-walk-1", activity_type="walking", start_at=at(TUE, "20:10"),
+                             duration_s=2400, local_date=TUE))
+    async with session_scope() as s:
+        await sim.coach.link_pending_activities(s, at(TUE, "22:50"))
+    async with session_scope() as s:
+        await sim.coach.link_pending_activities(s, at(TUE, "23:50"))  # повторная синхронизация
+    walks = await count(Commitment, Commitment.kind == "walk", Commitment.due_date == TUE)
+    assert walks == 1
+    async with session_scope() as s:
+        cm = (await s.execute(select(Commitment).where(Commitment.kind == "walk"))).scalar_one()
+        assert cm.status == "done" and cm.garmin_activity_id == "g-walk-1"
+        act = await s.get(GarminActivity, "g-walk-1")
+        assert act.linked
+
+
+async def test_weekly_coverage_three_of_seven(sims):
+    sim = await sims(at(SUN, "09:15"), garmin_enabled=True)
+    async with session_scope() as s:
+        for d in (date(2026, 12, 21), date(2026, 12, 23), date(2026, 12, 25)):
+            s.add(MetricSample(metric="sleep_seconds", value=Decimal(25200), metric_date=d,
+                               source="garmin", completeness="complete"))
+        for d in (date(2026, 12, 14), date(2026, 12, 15)):
+            s.add(MetricSample(metric="sleep_seconds", value=Decimal(21600), metric_date=d,
+                               source="garmin", completeness="complete"))
+    assert await sim.job("briefing") == "sent"
+    weekly = texts(sim.outbox_log)
+    assert "3/7" in weekly
+    assert "пропуск" in weekly.lower() or "нет данных" in weekly.lower()
+
+
+class Broken:
+    async def refresh_recent(self, *a: Any, **k: Any) -> Any:
+        raise RuntimeError("geekist down")
+
+
+def broken_provider(prefs: dict[str, Any]) -> Any:
+    class P:
+        async def phrase(self, **k: Any) -> str:
+            raise RuntimeError("model down")
+
+    return P()
+
+
+async def test_both_services_down(sims):
+    coach = Coach(provider_factory=broken_provider, garmin_sync=Broken())
+    sim = await sims(at(WED, "09:15"), coach, garmin_enabled=True, model_enabled=True)
+    assert await sim.job("briefing") == "sent"
+    assert len(sim.outbox_log) == 1
+    assert "оценк" in sim.last().text.lower()
+    sim.at("19:00")
+    assert await sim.job("charge") == "sent"
+    assert "%" not in sim.last().text
+    assert "заряд" in sim.last().text.lower()
+
+
+async def test_stranger_gets_nothing(sims):
+    sim = await sims(at(WED, "10:00"))
+    await sim.say("Пока 1450 ккал и 95 белка")
+    n = len(sim.outbox_log)
+    await sim.say("/today", user_id=STRANGER_ID)
+    await sim.say("Сегодня", user_id=STRANGER_ID)
+    assert len(sim.outbox_log) == n
+    await sim.callback("set:delivery:off", user_id=STRANGER_ID)
+    assert len(sim.outbox_log) == n
+    async with session_scope() as s:
+        assert await repo.get_pref(s, "delivery_mode") == "on"
+
+
+class FakeWriter:
+    def __init__(self) -> None:
+        self.created: list[dict[str, Any]] = []
+
+    async def preview(self, spec: dict[str, Any]) -> Any:
+        return SimpleNamespace(spec=spec, token=f"tok-{len(spec['steps'])}", summary_text="Full Body, 3 упражнения",
+                               expires_at=None)
+
+    async def create(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.created.append(payload)
+        return {"status": "saved", "workout_id": "w1"}
+
+
+async def _gym_session(sim: Sim) -> int:
+    await sim.say("Оценки 7 7 7 7 3")
+    sim.at("19:10")
+    await sim.say("иду в зал, есть 45 минут")
+    async with session_scope() as s:
+        return (await s.execute(select(TrainingSession.id).where(TrainingSession.local_date == sim.now.date()))).scalar_one()
+
+
+async def test_changed_preview_cannot_be_saved_with_old_confirmation(sims):
+    writer = FakeWriter()
+    coach = Coach(garmin_writer=writer)
+    sim = await sims(at(WED, "09:30"), coach, garmin_write_enabled=True)
+    sid = await _gym_session(sim)
+    await sim.callback(f"gprev:{sid}")
+    assert "Сохранить в Garmin" in labels([sim.last()])
+    _, save_data = sim.find_button("Сохранить в Garmin")
+    # План изменился после предпросмотра
+    async with session_scope() as s:
+        sess = await s.get(TrainingSession, sid)
+        planned = dict(sess.planned)
+        planned["exercises"] = list(planned["exercises"])[:-1]
+        sess.planned = planned
+    await sim.callback(save_data)
+    assert "изменился" in sim.last().text
+    assert writer.created == []
+    # Чужой не может нажать даже свежую кнопку
+    await sim.callback(f"gprev:{sid}")
+    _, fresh = sim.find_button("Сохранить в Garmin")
+    n = len(sim.outbox_log)
+    await sim.callback(fresh, user_id=STRANGER_ID)
+    assert len(sim.outbox_log) == n and writer.created == []
+    # Владелец сохраняет один раз; повторное нажатие ничего не шлёт в Garmin
+    await sim.callback(fresh)
+    assert "Сохранил" in sim.last().text
+    await sim.callback(fresh)
+    assert "уже использовано" in sim.last().text
+    assert len(writer.created) == 1
+
+
+async def test_expired_confirmation(sims):
+    writer = FakeWriter()
+    sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
+    sid = await _gym_session(sim)
+    await sim.callback(f"gprev:{sid}")
+    _, data = sim.find_button("Сохранить в Garmin")
+    sim.wait(16)
+    await sim.callback(data)
+    assert "устарел" in sim.last().text
+    assert writer.created == []
+    async with session_scope() as s:
+        assert (await s.execute(select(Confirmation.status))).scalar_one() == "expired"
+
+
+# ---------------------------------------------------------------------------- расписание и доставка
+
+
+async def test_scheduler_repeat_does_not_duplicate(sims):
+    sim = await sims(at(WED, "09:15"))
+    assert await sim.job("briefing") == "sent"
+    assert await sim.job("briefing") == "nothing"
+    sim.wait(30)
+    assert await sim.job("briefing") == "nothing"
+    assert len(sim.outbox_log) == 1
+
+
+async def test_unknown_delivery_is_not_retried(sims):
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import SendMessage
+
+    sim = await sims(at(WED, "19:00"))
+    sim.fail_next_send = TelegramNetworkError(SendMessage(chat_id=1, text="x"), "timeout")
+    assert await sim.job("charge") == "unknown"
+    assert await sim.job("charge") == "nothing"
+    async with session_scope() as s:
+        row = (await s.execute(select(Outbox).where(Outbox.event_type == "charge"))).scalar_one()
+        assert row.status == "unknown"
+
+
+async def test_briefing_after_downtime_not_at_night(sims):
+    sim = await sims(at(WED, "02:00"))
+    assert await sim.job("briefing") in ("quiet hours", "outside window")
+    sim.at("14:00")
+    assert await sim.jobs.catch_up() == []
+    assert sim.outbox_log == []
+    sim.at("11:00")
+    out = await sim.jobs.catch_up()
+    assert ("briefing", "sent") in out
+
+
+async def test_log_mode_sends_nothing(sims):
+    sim = await sims(at(WED, "09:15"), delivery_mode="log")
+    assert await sim.job("briefing") == "logged"
+    assert sim.outbox_log == []
+
+
+async def test_charge_skipped_after_confirmation(sims):
+    sim = await sims(at(WED, "18:30"))
+    await sim.say("зарядил")
+    sim.at("19:00")
+    assert await sim.job("charge") in ("nothing", "skipped")
+    assert all("заряд" not in o.text.lower() or o.at.hour < 19 for o in sim.outbox_log)
+
+
+async def test_pause_blocks_initiatives(sims):
+    sim = await sims(at(WED, "10:00"))
+    await sim.say("пауза до понедельника")
+    sim.at("09:15", days=1)
+    assert await sim.job("briefing") == "paused"
+
+
+# ---------------------------------------------------------------------------- контекст сообщений
+
+
+async def test_yesterday_after_midnight(sims):
+    sim = await sims(at(WED, "00:30"))
+    await sim.say("вчера гулял 30 минут")
+    async with session_scope() as s:
+        cm = (await s.execute(select(Commitment).where(Commitment.kind == "walk"))).scalar_one()
+        assert cm.due_date == TUE
+
+
+async def test_ambiguous_seventy_asks_once(sims):
+    sim = await sims(at(WED, "12:00"))
+    outs = await sim.say("70")
+    assert "?" in texts(outs)
+    assert len(labels(outs)) >= 2
+    await sim.press(labels(outs)[0])
+    assert await count(Checkin) == 0  # ни как оценка, ни как что-то ещё не записано без выбора
+
+
+async def test_food_question_mid_survey_keeps_survey(sims):
+    sim = await sims(at(WED, "09:15"))
+    await sim.job("briefing")
+    outs = await sim.say("что поесть?")
+    assert any(x in texts(outs).lower() for x in ("ккал", "белк", "ужин", "курица", "творог"))
+    await sim.say("4 5 7 8 9")
+    assert await count(Checkin, Checkin.local_date == WED) == 1
+
+
+async def test_reply_binds_to_message_date(sims):
+    sim = await sims(at(TUE, "09:15"))
+    await sim.job("briefing")
+    briefing = sim.last()
+    sim.at("10:00", days=1)
+    await sim.say("4 5 7 8 9", reply_to=briefing)
+    async with session_scope() as s:
+        row = (await s.execute(select(Checkin).where(Checkin.source != "bootstrap"))).scalar_one()
+        assert row.local_date == TUE
+
+
+async def test_severe_symptom_stops_sport(sims):
+    sim = await sims(at(WED, "12:00"))
+    outs = await sim.say("болит в груди и темнеет в глазах")
+    assert "103" in texts(outs) or "112" in texts(outs)
+    async with session_scope() as s:
+        plan = (await s.execute(select(DailyPlan).where(DailyPlan.is_current.is_(True)))).scalar_one()
+        assert plan.mode == "stop"
+
+
+async def test_bootstrap_reimport_does_not_overwrite(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("вес 85,6")
+    assert await sim.load_bootstrap(BOOTSTRAP) == "already"
+    async with session_scope() as s:
+        assert await repo.get_pref(s, "delivery_mode") == "on"
+    assert await count(Checkin, Checkin.source == "bootstrap") == 1
+
+
+async def test_export_has_no_secrets(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("вес 85,6")
+    await sim.say("/export")
+    assert sim.documents, "экспорт не пришёл файлом"
+    blob = sim.documents[-1].decode("utf-8")
+    assert "85.6" in blob or "85,6" in blob
+    for bad in ("access_token", "refresh_token", "BOT_TOKEN", "Bearer"):
+        assert bad not in blob
+
+
+async def test_garmin_privacy_shown_before_first_read(sims):
+    calls: list[str] = []
+
+    class Sync:
+        async def refresh_recent(self, *a: Any, **k: Any) -> Any:
+            calls.append("refresh")
+            return None
+
+    sim = await sims(at(WED, "12:00"), Coach(garmin_sync=Sync()), garmin_enabled=True,
+                     garmin_privacy_shown=False)
+    outs = await sim.say("/sync")
+    assert calls == [] and ("данн" in texts(outs).lower())

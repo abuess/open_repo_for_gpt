@@ -26,6 +26,7 @@ Sender = Callable[[int, Any], Awaitable[int | None]]  # (chat_id, Reply) -> mess
 class Claimed:
     id: int
     owner_id: int
+    message_id: int | None = None
 
 
 async def prepare(owner_id: int, d: date, event_type: str, slot: str,
@@ -78,6 +79,7 @@ async def deliver(claimed: Claimed, reply: Any, sender: Sender, mode: str) -> st
     except TelegramAPIError as e:
         await mark(claimed.id, "failed", error=str(e)[:300])
         return "failed"
+    claimed.message_id = mid
     await mark(claimed.id, "sent", telegram_message_id=mid, sent_at=datetime.now(clock.TZ))
     return "sent"
 

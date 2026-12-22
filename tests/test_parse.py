@@ -163,6 +163,27 @@ def test_walk(text, expected):
     assert parse_walk(text) == expected
 
 
+DAY_ONE = "4 5 7 8 9. Спал 6 часов, вчера гулял минут 25. Сегодня на зал есть только полчаса."
+
+
+def test_day_one_message_splits_durations():
+    from app.dialog.parse import parse_available_minutes
+
+    assert parse_walk(DAY_ONE) == WalkReport(25, -1)
+    assert parse_available_minutes(DAY_ONE) == 30
+    assert parse_sleep_hours(DAY_ONE) == D("6")
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("есть 35 минут", 35), ("погулял 40 минут", None), ("спал 7 часов", None),
+    ("спал 7 часов, на зал час", 60), ("прогулка полчаса. В зал есть 45 минут", 45),
+])
+def test_available_minutes(text, expected):
+    from app.dialog.parse import parse_available_minutes
+
+    assert parse_available_minutes(text) == expected
+
+
 @pytest.mark.parametrize("text,offset", [
     ("сегодня", 0), ("вчера", -1), ("позавчера", -2), ("ЗАВТРА встаю в 7", 1), ("послезавтра", 0),
 ])

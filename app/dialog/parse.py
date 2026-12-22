@@ -274,16 +274,36 @@ class WalkReport:
     day_offset: int
 
 
+_WALK = re.compile(r"\b(?P<negative>не )?(?:гулял|прогулка|прогулялся|погулял|выходил гулять|прошелся)\b")
+_SLEEP_CLAUSE = re.compile(r"\b(?:спал|поспал|проспал|сон|сна)\b")
+
+
+def clauses(text: str) -> list[str]:
+    """Части сообщения: предложения и фрагменты между запятыми."""
+    return [p.strip() for p in re.split(r"[.;!?\n]+(?:\s|$)|,\s*", _clean(text)) if p.strip()]
+
+
 def parse_walk(text: str) -> WalkReport | None:
-    """Распознаёт сообщение о состоявшейся прогулке."""
-    text = _clean(text)
-    walk = re.search(
-        r"\b(?P<negative>не )?(?:гулял|прогулка|прогулялся|погулял|выходил гулять|прошелся)\b",
-        text,
-    )
-    if not walk or walk["negative"]:
-        return None
-    return WalkReport(parse_duration_minutes(text), -1 if re.search(r"\bвчера\b", text) else 0)
+    """Распознаёт сообщение о состоявшейся прогулке. Длительность берётся из той же части фразы."""
+    for part in clauses(text):
+        walk = _WALK.search(part)
+        if not walk:
+            continue
+        if walk["negative"]:
+            return None
+        return WalkReport(parse_duration_minutes(part), -1 if re.search(r"\bвчера\b", part) else 0)
+    return None
+
+
+def parse_available_minutes(text: str) -> int | None:
+    """Время на тренировку: длительность из части фразы, где речь не о сне и не о прогулке."""
+    for part in clauses(text):
+        if _WALK.search(part) or _SLEEP_CLAUSE.search(part):
+            continue
+        minutes = parse_duration_minutes(part)
+        if minutes is not None:
+            return minutes
+    return None
 
 
 def parse_relative_day(text: str) -> int:

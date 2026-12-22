@@ -12,7 +12,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 from sqlalchemy import delete, desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -458,8 +458,8 @@ class Coach:
             handled = True
 
         # 6) Время на тренировку
-        dur = P.parse_duration_minutes(text)
-        if dur is not None and not walk:
+        dur = P.parse_available_minutes(text)
+        if dur is not None:
             minutes = dur
             handled, replan, replan_reason = True, True, f"есть {dur} минут"
 

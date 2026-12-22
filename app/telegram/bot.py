@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -172,7 +171,3 @@ async def set_commands(bot: Bot) -> None:
         BotCommand(command="sync", description="Обновить Garmin"),
         BotCommand(command="help", description="Что я понимаю"),
     ])
-
-
-def _unused(_: datetime) -> None:  # pragma: no cover
-    pass
