@@ -32,7 +32,9 @@ from typing import Any
 
 OUT_DIR = Path(__file__).resolve().parent / "out"
 SERVER_SECRETS = "/opt/telegram-coach/secrets"
-WAIT_SECONDS = 300
+WAIT_SECONDS = 900
+# Cloudflare перед Geekist отклоняет стандартный User-Agent Python-urllib (ошибка 1010).
+USER_AGENT = "telegram-coach-connect/1.0"
 
 # --- OpenAI (Sign in with ChatGPT) ---
 OPENAI_ISSUER = "https://auth.openai.com"
@@ -94,7 +96,7 @@ def http_post(url: str, *, form: dict[str, str] | None = None, body: dict[str, A
         data = json.dumps(body or {}).encode("utf-8")
         ctype = "application/json"
     req = urllib.request.Request(
-        url, data=data, method="POST", headers={"Content-Type": ctype, "Accept": "application/json"}
+        url, data=data, method="POST", headers={"Content-Type": ctype, "Accept": "application/json", "User-Agent": USER_AGENT}
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -110,7 +112,7 @@ def http_post(url: str, *, form: dict[str, str] | None = None, body: dict[str, A
 
 
 def http_get_json(url: str) -> Any:
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read())
 
@@ -215,8 +217,13 @@ def check_callback(params: dict[str, str], state: str, redirect: str, port: int)
         if "redirect" in (err + desc).lower():
             print(LOOPBACK_HINT.format(redirect=redirect, port=port))
         raise SystemExit(2)
-    if not secrets.compare_digest(params.get("state", ""), state):
-        raise SystemExit("Параметр state не совпал — вход прерван. Запустите скрипт заново.")
+    got = params.get("state", "")
+    if not got:
+        raise SystemExit("Сервер вернул ответ без параметра state — вход прерван. Ключи ответа: "
+                         + ", ".join(sorted(params)))
+    if not secrets.compare_digest(got, state):
+        raise SystemExit("Параметр state не совпал — похоже, ответ пришёл из старой вкладки входа. "
+                         "Закройте прежние вкладки входа и запустите скрипт заново.")
     if not params.get("code"):
         raise SystemExit("В ответе нет кода авторизации.")
 
