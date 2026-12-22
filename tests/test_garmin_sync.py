@@ -278,3 +278,18 @@ async def test_reauth_stops_sync(clean_db):
 
 def test_notice_type_is_shared():
     assert Notice("a", "h", "t").action_required is False
+
+
+@pytest.mark.db
+async def test_first_refresh_loads_history(clean_db):
+    now = [datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)]
+    client = FakeClient(handlers())
+    await make_sync(client, now).refresh_recent(days=3)
+    starts = {a.get("startDate") for _, a in client.calls if a.get("startDate")}
+    assert str(TODAY - timedelta(days=27)) in starts
+
+    now[0] += timedelta(hours=2)
+    client2 = FakeClient(handlers())
+    await make_sync(client2, now).refresh_recent(days=3)
+    starts2 = {a.get("startDate") for _, a in client2.calls if a.get("startDate")}
+    assert str(TODAY - timedelta(days=27)) not in starts2
