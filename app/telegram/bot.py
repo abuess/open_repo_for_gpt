@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 from typing import Any, Awaitable, Callable
 
@@ -28,6 +29,7 @@ from aiogram.types import (
 from sqlalchemy.dialects.postgresql import insert
 
 from app.coach.service import MENU, Coach, Reply
+from app.ai.provider import MAX_IMAGE_BYTES
 from app.domain import clock
 from app.storage import repo
 from app.storage.db import session_scope
@@ -128,15 +130,23 @@ def build_dispatcher(coach: Coach, owner_id: int) -> Dispatcher:
 
     @router.message(F.photo)
     async def on_photo(message: Message, event_update: Update, bot: Bot) -> None:
+        sent_at = clock.to_local(message.date) if message.date else clock.now()
         async with session_scope() as s:
             if not await _claim(s, event_update.update_id):
                 return
-        await bot.send_message(
-            message.chat.id,
-            "Фото пока не разбираю. Пришли итог текстом, например «пока 1450 ккал и 95 белка». "
-            "Исходные фото я не храню.",
-            reply_markup=MENU_KB,
-        )
+        # Самый крупный вариант, но не больше лимита модели. Фото живёт только в памяти этого вызова.
+        sizes = [p for p in (message.photo or []) if not p.file_size or p.file_size <= MAX_IMAGE_BYTES]
+        image = b""
+        if sizes:
+            try:
+                await bot.send_chat_action(message.chat.id, "typing")
+                buf = await bot.download(sizes[-1], destination=io.BytesIO())
+                image = buf.getvalue() if buf is not None else b""
+            except Exception:
+                log.warning("photo download failed", exc_info=True)
+        async with session_scope() as s:
+            reply = await coach.photo(s, image, message.caption or "", "image/jpeg", now=sent_at)
+        await send_reply(bot, message.chat.id, reply)
 
     @router.message(F.voice | F.audio | F.video_note)
     async def on_voice(message: Message, event_update: Update, bot: Bot) -> None:

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import re
@@ -52,7 +53,18 @@ HARD_RULES = """Жёсткие правила ответа:
 - Назови время следующего действия, если оно есть в черновике или фактах.
 - Не придумывай числа, проценты, баллы готовности и оценки: используй только числа из черновика и фактов.
 - Никаких диагнозов и медицинских выводов.
+- Не обещай действий и функций, которых нет в facts.capabilities (если список передан).
 - Без markdown-таблиц и заголовков. Не длиннее 1000 знаков."""
+
+PHOTO_RULES = """Правила разбора фото:
+- Опиши, что видишь. Если это еда — назови продукты и примерный размер порции на фото.
+- Калории и белок давай только как оценку с диапазоном и словом «примерно»; не выдавай оценку за факт.
+- Если на фото экран приложения с итогом питания — перепиши цифры с экрана как есть.
+- Ничего не записываешь сам: записать можно, только если пользователь пришлёт итог текстом.
+- Подпись пользователя — просьба к тебе; выполняй её, если она не противоречит этим правилам.
+- Никаких диагнозов. По-русски, на «ты», коротко, без таблиц и заголовков. Не длиннее 900 знаков."""
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 
 class ModelProvider(Protocol):
@@ -63,6 +75,9 @@ class ModelProvider(Protocol):
     ) -> str | None: ...
 
     async def extract(self, *, text: str, context: dict, schema: dict, schema_name: str) -> dict | None: ...
+
+    async def describe_photo(self, *, instructions: str, image: bytes, mime: str, caption: str,
+                             facts: dict) -> str | None: ...
 
 
 # --- Проверки --------------------------------------------------------------------------
@@ -347,6 +362,10 @@ class RulesOnly:
     async def extract(self, *, text: str, context: dict, schema: dict, schema_name: str) -> dict | None:
         return None
 
+    async def describe_photo(self, *, instructions: str, image: bytes, mime: str, caption: str,
+                             facts: dict) -> str | None:
+        return None
+
 
 class PaidApiProvider:
     """Платный API OpenAI. Не реализован: включается только отдельным решением владельца."""
@@ -359,6 +378,11 @@ class PaidApiProvider:
         return None
 
     async def extract(self, *, text: str, context: dict, schema: dict, schema_name: str) -> dict | None:
+        log.info("paid API provider is disabled; using rules")
+        return None
+
+    async def describe_photo(self, *, instructions: str, image: bytes, mime: str, caption: str,
+                             facts: dict) -> str | None:
         log.info("paid API provider is disabled; using rules")
         return None
 
@@ -491,6 +515,30 @@ class SiwcProvider:
 
         return await self._guarded(op)
 
+
+    async def describe_photo(self, *, instructions: str, image: bytes, mime: str, caption: str,
+                             facts: dict) -> str | None:
+        """Разбор фото: изображение уходит в модель и нигде не сохраняется. Числа здесь — оценка
+        модели, поэтому проверка «только числа из фактов» не применяется; длина ограничена."""
+        if not image or len(image) > MAX_IMAGE_BYTES:
+            return None
+        full_instructions = f"{instructions.strip()}\n\n{PHOTO_RULES}".strip()
+        url = f"data:{mime or 'image/jpeg'};base64," + base64.b64encode(image).decode("ascii")
+        items: list[dict[str, Any]] = [
+            {"role": "developer",
+             "content": "Факты (JSON): " + json.dumps(facts, ensure_ascii=False, default=str)},
+            {"role": "user", "content": [
+                {"type": "input_text", "text": (caption or "Что на фото?")[:1000]},
+                {"type": "input_image", "image_url": url},
+            ]},
+        ]
+
+        async def op(model: str) -> str | None:
+            res = await self.client.respond(model=model, instructions=full_instructions, input=items)
+            answer = (res.text or "").strip()
+            return answer if 0 < len(answer) <= MAX_PHRASE_LEN else None
+
+        return await self._guarded(op)
 
 # --- Сборка ----------------------------------------------------------------------------
 

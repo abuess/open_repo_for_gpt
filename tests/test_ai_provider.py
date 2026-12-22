@@ -296,3 +296,23 @@ async def test_db_budget_pause_survives_day_change(clean_db):
     fresh = prov.DbModelBudget(session_scope, daily_limit=10)
     assert not await fresh.allow()
     assert fresh.last_problem == "reauth_required"
+
+
+async def test_describe_photo_sends_image_and_allows_estimates():
+    client = FakeClient(text="Лосось с овощами, примерно 450–600 ккал и 35–45 г белка.")
+    p = SiwcProvider(client, "m", MemoryBudget())
+    out = await p.describe_photo(instructions="Ты тренер.", image=b"\xff\xd8jpeg", mime="image/jpeg",
+                                 caption="Не записывай, просто скажи что увидел", facts={"target": {"kcal": 2600}})
+    assert out and "450" in out
+    content = client.requests[0]["input"][1]["content"]
+    assert content[0] == {"type": "input_text", "text": "Не записывай, просто скажи что увидел"}
+    assert content[1]["type"] == "input_image" and content[1]["image_url"].startswith("data:image/jpeg;base64,")
+    assert "примерно" in client.requests[0]["instructions"]
+
+
+async def test_describe_photo_rejects_oversized_image():
+    client = FakeClient(text="x")
+    p = SiwcProvider(client, "m", MemoryBudget())
+    big = b"0" * (prov.MAX_IMAGE_BYTES + 1)
+    assert await p.describe_photo(instructions="", image=big, mime="image/jpeg", caption="", facts={}) is None
+    assert client.requests == []

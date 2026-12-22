@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -68,6 +69,18 @@ class Ctx:
     today: date
     prefs: dict[str, Any]
     profile: dict[str, Any]
+
+
+# Что бот умеет: модель видит этот список и не обещает другого.
+CAPABILITIES = [
+    "утренний опрос из пяти оценок и план дня",
+    "дневник: итог питания текстом, сон, вес, талия, прогулки, подходы в зале",
+    "разбор фото еды или экрана с итогом: описание и примерная оценка, без записи в дневник",
+    "остаток по калориям и белку, подсказка, что поесть",
+    "чтение данных Garmin (сон, шаги, HRV, пульс покоя), если подключено",
+    "недельный разбор, напоминания, пауза, экспорт и удаление данных",
+]
+NO_MEMORY_RE = re.compile(r"не\s+(записыва|запомина|сохраня|запиш|запомн|сохран)", re.IGNORECASE)
 
 
 class Coach:
@@ -1017,7 +1030,7 @@ class Coach:
                 history = [(t.role, t.text) for t in await repo.recent_turns(c.s, 6)]
                 answer = await provider.phrase(
                     instructions=str(c.profile.get("coach_instructions") or ""),
-                    facts={"question": text, "profile": {k: c.profile.get(k) for k in (
+                    facts={"question": text, "capabilities": CAPABILITIES, "profile": {k: c.profile.get(k) for k in (
                         "kcal_target", "protein_g_target", "goal", "training_days", "training_time", "restrictions")}},
                     draft=("Ответь коротко на вопрос пользователя как тренер, опираясь только на факты. "
                            "Если для ответа не хватает данных, скажи, чего не хватает."),
@@ -1029,6 +1042,37 @@ class Coach:
                 await repo.remember_turn(c.s, "coach", answer, c.today)
                 return Reply(answer)
         return Reply("Не уверен, что понял. " + T.NO_MODEL_MODE + "\n\n" + T.HELP)
+
+    async def photo(self, s: AsyncSession, image: bytes, caption: str = "", mime: str = "image/jpeg",
+                    now: datetime | None = None) -> Reply:
+        """Фото: модель описывает, что видит, и оценивает еду. Фото не сохраняется, в дневник ничего
+        не пишется. По просьбе в подписи («не записывай») реплики не попадают и в историю диалога."""
+        c = await self.ctx(s, now)
+        caption = (caption or "").strip()
+        keep = not NO_MEMORY_RE.search(caption)
+        if keep:
+            await repo.remember_turn(s, "user", ("[фото] " + caption).strip(), c.today)
+        if not c.prefs.get("model_enabled") or self.provider_factory is None:
+            return Reply(T.PHOTO_NO_MODEL)
+        total = await self._day_total(c, c.today)
+        target = self.target_macros(c)
+        facts: dict[str, Any] = {"target": {"kcal": target.kcal, "protein_g": target.protein_g}}
+        if total.basis != "none":
+            facts["eaten_today"] = {"kcal": total.eaten.kcal, "protein_g": total.eaten.protein_g}
+        answer: str | None = None
+        try:
+            provider = self.provider_factory(c.prefs)
+            answer = await provider.describe_photo(
+                instructions=str(c.profile.get("coach_instructions") or ""),
+                image=image, mime=mime, caption=caption, facts=facts,
+            )
+        except Exception:  # модель никогда не ломает ответ
+            log.exception("model photo failed")
+        if not answer:
+            return Reply(T.PHOTO_FAILED)
+        if keep:
+            await repo.remember_turn(s, "coach", answer, c.today)
+        return Reply(answer)
 
     # ------------------------------------------------------------------ меню и команды
 

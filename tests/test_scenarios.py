@@ -25,6 +25,7 @@ from app.storage.models import (
     Commitment,
     Confirmation,
     DailyPlan,
+    FoodEntry,
     FoodSnapshot,
     GarminActivity,
     GarminSync,
@@ -725,3 +726,56 @@ async def test_free_text_model_down_keeps_history_clean(sims):
     async with session_scope() as s:
         turns = [t.text for t in await repo.recent_turns(s, 6)]
     assert not any("Ответь коротко" in t for t in turns)
+
+
+def photo_provider(seen: dict[str, Any]) -> Any:
+    def factory(prefs: dict[str, Any]) -> Any:
+        class P:
+            async def describe_photo(self, **k: Any) -> str:
+                seen.update(k)
+                return "Вижу лосось с картофелем и овощами — примерно 500–650 ккал."
+
+            async def phrase(self, **k: Any) -> str:
+                seen.update(k)
+                return "Ок."
+
+        return P()
+
+    return factory
+
+
+async def test_photo_described_by_model_and_not_logged(sims):
+    seen: dict[str, Any] = {}
+    sim = await sims(at(WED, "14:00"), Coach(provider_factory=photo_provider(seen)), model_enabled=True)
+    async with session_scope() as s:
+        r = await sim.coach.photo(s, b"\xff\xd8img", "Не записывай в память\nПросто скажи что увидел", now=sim.now)
+    assert "лосось" in r.text
+    assert seen["image"] == b"\xff\xd8img" and seen["facts"]["target"]["kcal"]
+    async with session_scope() as s:
+        turns = [t.text for t in await repo.recent_turns(s, 10)]
+        n_food = (await s.execute(select(func.count()).select_from(FoodEntry))).scalar_one()
+    assert not any("фото" in t or "лосось" in t for t in turns)
+    assert n_food == 0
+
+
+async def test_photo_kept_in_history_without_opt_out(sims):
+    sim = await sims(at(WED, "14:00"), Coach(provider_factory=photo_provider({})), model_enabled=True)
+    async with session_scope() as s:
+        await sim.coach.photo(s, b"img", "обед", now=sim.now)
+    async with session_scope() as s:
+        turns = [t.text for t in await repo.recent_turns(s, 10)]
+    assert "[фото] обед" in turns
+
+
+async def test_photo_without_model_explains(sims):
+    sim = await sims(at(WED, "14:00"))
+    async with session_scope() as s:
+        r = await sim.coach.photo(s, b"img", "", now=sim.now)
+    assert "модел" in r.text and "не храню" in r.text
+
+
+async def test_free_text_gets_capabilities(sims):
+    seen: dict[str, Any] = {}
+    sim = await sims(at(WED, "10:00"), Coach(provider_factory=photo_provider(seen)), model_enabled=True)
+    await sim.say("Как дела сейчас бро")
+    assert seen["facts"]["capabilities"]
