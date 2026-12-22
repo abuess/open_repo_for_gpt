@@ -1,0 +1,13 @@
+# Личные данные и секреты никогда не попадают в репозиторий
+private/
+secrets/
+backups/
+*.env
+.env*
+!deploy/.env.example
+coach.bootstrap.yaml
+*credentials*.json
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

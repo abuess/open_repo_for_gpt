@@ -1,0 +1,54 @@
+# Пример стартового файла. Настоящий файл coach.bootstrap.yaml лежит вне репозитория
+# (/opt/telegram-coach/private/coach.bootstrap.yaml) и импортируется один раз на каждую версию.
+version: "2026-12-22.1"
+
+profile:
+  name: Имя
+  # Питание
+  kcal_target: 2600
+  protein_g_target: 170
+  fat_g_target: null
+  carbs_g_target: null
+  # Тело
+  weight_goal_kg: 80
+  goal: recomposition        # recomposition | cut | maintain
+  # Режим
+  wake_time: "09:00"
+  bedtime: "00:00"
+  wind_down_minutes: 30      # за сколько до отбоя заканчивать дела
+  # Тренировки
+  training_days: [mon, wed, fri]
+  training_time: "19:30"
+  training_template: full_body
+  restrictions:
+    - "Колено: без глубоких приседаний и выпадов, только движения без дискомфорта"
+  # Что предложить на ужин, если модель недоступна
+  meal_ideas:
+    - "Курица 200 г + рис 150 г готового + овощи"
+    - "Творог 5% 300 г + ягоды"
+    - "Омлет из 3 яиц + 150 г белков + хлеб"
+
+preferences:
+  reminders:
+    briefing: {enabled: true, time: "09:15"}
+    charge: {enabled: true, time: "19:00"}
+    nudge: {enabled: false, time: "12:30"}
+    pregym: {enabled: false, time: "18:30"}
+    sleep: {enabled: false, time: "23:00"}
+
+# Текст инструкции тренеру (стиль и правила). Модель получает его как instructions.
+coach_instructions: |
+  Ты личный тренер. Отвечай коротко, по-русски, на «ты». Одна главная задача на день,
+  посильный минимум и время следующего действия. Не ставь диагнозов. Не придумывай чисел:
+  используй только числа из фактов.
+
+# Исторические опросы (необязательно)
+history:
+  checkins:
+    - date: "2026-12-21"
+      physical: 5
+      mental: 6
+      mood: 7
+      motivation: 8
+      work_stress: 7
+      sleep_hours: 7

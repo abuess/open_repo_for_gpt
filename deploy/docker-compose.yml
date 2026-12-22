@@ -1,0 +1,48 @@
+# Развёртывание: /opt/telegram-coach/deploy, запуск `docker compose up -d --build`.
+# Наружу ничего не публикуется: бот работает через long polling.
+name: telegram-coach
+
+services:
+  coach:
+    build:
+      context: ..
+      args:
+        DEV: "1"
+    container_name: telegram-coach
+    env_file: ./.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://coach:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@coach-db:5432/coach
+      TEST_DATABASE_URL: postgresql+asyncpg://coach:${POSTGRES_PASSWORD}@coach-db:5432/coach_test
+      SECRETS_DIR: /secrets
+      BOOTSTRAP_PATH: /private/coach.bootstrap.yaml
+    volumes:
+      - ../secrets:/secrets
+      - ../private:/private:ro
+    depends_on:
+      coach-db:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+
+  coach-db:
+    image: postgres:16-alpine
+    container_name: telegram-coach-db
+    environment:
+      POSTGRES_USER: coach
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: coach
+    volumes:
+      - coach-db:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coach -d coach"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+
+volumes:
+  coach-db:
