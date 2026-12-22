@@ -128,7 +128,7 @@ class Sim:
     # ------------------------------------------------------------------ действия
 
     def _user(self, uid: int) -> User:
-        return User(id=uid, is_bot=False, first_name="Дамир" if uid == self.owner_id else "Чужой")
+        return User(id=uid, is_bot=False, first_name="Владелец" if uid == self.owner_id else "Чужой")
 
     async def say(self, text: str, *, user_id: int | None = None, reply_to: Out | None = None,
                   update_id: int | None = None, sent_at: datetime | None = None) -> list[Out]:
