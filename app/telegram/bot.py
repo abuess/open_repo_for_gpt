@@ -1,0 +1,178 @@
+"""Telegram: только личный чат владельца. Каждый update и callback проверяется по числовому ID.
+
+Повтор того же update ничего не добавляет: update_id фиксируется в одной транзакции
+с изменениями, которые он вызвал.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any, Awaitable, Callable
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    TelegramObject,
+    Update,
+)
+from sqlalchemy.dialects.postgresql import insert
+
+from app.coach.service import MENU, Coach, Reply
+from app.domain import clock
+from app.storage import repo
+from app.storage.db import session_scope
+from app.storage.models import InboundEvent
+
+log = logging.getLogger(__name__)
+
+MENU_KB = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=MENU[0]), KeyboardButton(text=MENU[1]), KeyboardButton(text=MENU[2])],
+        [KeyboardButton(text=MENU[3]), KeyboardButton(text=MENU[4]), KeyboardButton(text=MENU[5])],
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+)
+
+
+def inline(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup | None:
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows]
+    )
+
+
+class OwnerOnly(BaseMiddleware):
+    """Отбрасывает всё, что не от владельца или не из личного чата. Первый написавший владельцем не становится."""
+
+    def __init__(self, owner_id: int) -> None:
+        self.owner_id = owner_id
+
+    async def __call__(self, handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+                       event: TelegramObject, data: dict[str, Any]) -> Any:
+        user = getattr(event, "from_user", None)
+        chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
+        if user is None or user.id != self.owner_id or not self.owner_id:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Недоступно.", show_alert=False)
+            log.info("rejected update from non-owner")
+            return None
+        if chat is not None and chat.type != "private":
+            return None
+        return await handler(event, data)
+
+
+async def send_reply(bot: Bot, chat_id: int, reply: Reply, reply_to: int | None = None) -> int | None:
+    """Отправка ответа на входящее сообщение. Возвращает message_id основного сообщения."""
+    first_id = None
+    if reply.text:
+        msg = await bot.send_message(
+            chat_id, reply.text[:4096], reply_markup=inline(reply.buttons) or MENU_KB,
+            reply_to_message_id=None,
+        )
+        first_id = msg.message_id
+    if reply.document:
+        name, blob = reply.document
+        await bot.send_document(chat_id, BufferedInputFile(blob, filename=name))
+    for extra in reply.extra:
+        if extra and extra.text:
+            await bot.send_message(chat_id, extra.text[:4096], reply_markup=inline(extra.buttons) or MENU_KB)
+    return first_id
+
+
+def build_dispatcher(coach: Coach, owner_id: int) -> Dispatcher:
+    dp = Dispatcher()
+    router = Router()
+    mw = OwnerOnly(owner_id)
+    router.message.outer_middleware(mw)
+    router.callback_query.outer_middleware(mw)
+
+    async def _claim(s: Any, update_id: int | None) -> bool:
+        if update_id is None:
+            return True
+        res = await s.execute(
+            insert(InboundEvent).values(update_id=update_id).on_conflict_do_nothing().returning(InboundEvent.update_id)
+        )
+        return res.scalar_one_or_none() is not None
+
+    @router.message(F.text)
+    async def on_text(message: Message, event_update: Update, bot: Bot) -> None:
+        sent_at = clock.to_local(message.date) if message.date else clock.now()
+        async with session_scope() as s:
+            if not await _claim(s, event_update.update_id):
+                return
+            reply_to = message.reply_to_message.message_id if message.reply_to_message else None
+            reply = await coach.handle_text(s, message.text or "", now=sent_at, reply_to=reply_to)
+        mid = await send_reply(bot, message.chat.id, reply)
+        if mid and reply.link:
+            async with session_scope() as s:
+                entity, eid, d = reply.link
+                await repo.link_message(s, mid, entity, eid, d)
+
+    @router.message(F.photo)
+    async def on_photo(message: Message, event_update: Update, bot: Bot) -> None:
+        async with session_scope() as s:
+            if not await _claim(s, event_update.update_id):
+                return
+        await bot.send_message(
+            message.chat.id,
+            "Фото пока не разбираю. Пришли итог текстом, например «пока 1450 ккал и 95 белка». "
+            "Исходные фото я не храню.",
+            reply_markup=MENU_KB,
+        )
+
+    @router.message(F.voice | F.audio | F.video_note)
+    async def on_voice(message: Message, bot: Bot) -> None:
+        await bot.send_message(message.chat.id, "Голосовые пока не понимаю — напиши текстом.", reply_markup=MENU_KB)
+
+    @router.callback_query()
+    async def on_callback(cb: CallbackQuery, event_update: Update, bot: Bot) -> None:
+        now = clock.now()
+        async with session_scope() as s:
+            if not await _claim(s, event_update.update_id):
+                await cb.answer()
+                return
+            reply = await coach.handle_callback(s, cb.data or "", now=now)
+        await cb.answer()
+        if cb.message is not None:
+            mid = await send_reply(bot, cb.message.chat.id, reply)
+            if mid and reply.link:
+                async with session_scope() as s:
+                    entity, eid, d = reply.link
+                    await repo.link_message(s, mid, entity, eid, d)
+
+    dp.include_router(router)
+    return dp
+
+
+def make_bot(token: str) -> Bot:
+    return Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True))
+
+
+async def set_commands(bot: Bot) -> None:
+    from aiogram.types import BotCommand
+
+    await bot.set_my_commands([
+        BotCommand(command="today", description="Сегодня"),
+        BotCommand(command="gym", description="Зал"),
+        BotCommand(command="food", description="Питание"),
+        BotCommand(command="sleep", description="Сон"),
+        BotCommand(command="progress", description="Прогресс"),
+        BotCommand(command="settings", description="Настройки"),
+        BotCommand(command="week", description="Отчёт за неделю"),
+        BotCommand(command="sync", description="Обновить Garmin"),
+        BotCommand(command="help", description="Что я понимаю"),
+    ])
+
+
+def _unused(_: datetime) -> None:  # pragma: no cover
+    pass

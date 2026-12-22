@@ -1,0 +1,187 @@
+"""Расписание инициатив бота (Europe/Moscow). Плановое время зала само рассылку не запускает.
+
+Каждая задача: проверить режим доставки, паузу, тихие часы и условия → занять слот outbox
+вместе с изменением состояния → отправить. После простоя устаревший брифинг ночью не уходит.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, time, timedelta
+from typing import Any, Awaitable, Callable
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from sqlalchemy import select
+
+from app.coach import facts as F
+from app.coach.service import Coach, Reply
+from app.domain import clock
+from app.jobs import outbox
+from app.storage import repo
+from app.storage.db import session_scope
+from app.storage.models import Checkin, TrainingSession
+
+log = logging.getLogger(__name__)
+
+# Сколько после планового времени задача ещё актуальна (при запуске после простоя)
+GRACE = {
+    "briefing": timedelta(hours=4),
+    "charge": timedelta(hours=3),
+    "nudge": timedelta(hours=3),
+    "pregym": timedelta(minutes=50),
+    "sleep": timedelta(minutes=25),
+}
+WEEKDAYS = {"pregym": "mon,wed,fri"}
+
+
+class Jobs:
+    def __init__(self, coach: Coach, owner_id: int, sender: outbox.Sender,
+                 now_fn: Callable[[], datetime] = clock.now) -> None:
+        self.coach = coach
+        self.owner_id = owner_id
+        self.sender = sender
+        self.now_fn = now_fn
+        self.scheduler: AsyncIOScheduler | None = None
+
+    # -------------------------------------------------------------- общие проверки
+
+    async def _gate(self, kind: str, now: datetime) -> tuple[bool, str, dict[str, Any]]:
+        async with session_scope() as s:
+            prefs = await repo.all_prefs(s)
+        mode = prefs.get("delivery_mode") or "off"
+        if mode == "off":
+            return False, "delivery off", prefs
+        rem = (prefs.get("reminders") or {}).get(kind) or {}
+        if not rem.get("enabled"):
+            return False, "disabled", prefs
+        pause = prefs.get("pause_until")
+        if pause and clock.local_date(now) <= date.fromisoformat(pause):
+            return False, "paused", prefs
+        if clock.is_quiet(now):
+            return False, "quiet hours", prefs
+        planned = clock.at(clock.local_date(now), clock.parse_hhmm(rem.get("time", "09:15")))
+        if now < planned - timedelta(minutes=2) or now > planned + GRACE.get(kind, timedelta(hours=1)):
+            return False, "outside window", prefs
+        return True, mode, prefs
+
+    async def run(self, kind: str, now: datetime | None = None) -> str:
+        now = clock.to_local(now or self.now_fn())
+        ok, why, prefs = await self._gate(kind, now)
+        if not ok:
+            log.info("job %s skipped: %s", kind, why)
+            return why
+        builder = getattr(self, f"_build_{kind}")
+        prepared = await outbox.prepare(self.owner_id, now.date(), kind, "main", lambda s: builder(s, now, prefs))
+        if prepared is None:
+            return "nothing"
+        claimed, reply = prepared
+        result = await outbox.deliver(claimed, reply, self.sender, why)
+        if result == "sent" and reply.link:
+            async with session_scope() as s:
+                st = await outbox.slot_state(self.owner_id, now.date(), kind)
+                _ = st
+        return result
+
+    # -------------------------------------------------------------- построители сообщений
+
+    async def _build_briefing(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:
+        cur = await F.current_checkin(s, now.date())
+        reply = await self.coach.briefing(s, now)
+        if reply is not None and cur.complete:
+            # Опрос уже пройден раньше: только новое, без повторного вопроса
+            reply.buttons = [row for row in reply.buttons if not any(d.startswith("survey") for _, d in row)]
+        return reply
+
+    async def _build_charge(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:
+        if prefs.get("charged_on") == now.date().isoformat():
+            return None
+        text = ("Вечерняя проверка: посмотри заряд часов и телефона, при необходимости заряди по очереди "
+                "и синхронизируй Garmin Connect. Напиши «зарядил», когда готово.")
+        return Reply(text)
+
+    async def _build_nudge(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:
+        cur = await F.current_checkin(s, now.date())
+        survey = await repo.get_state(s, "survey", now)
+        if cur.complete or survey is None or survey.get("declined"):
+            return None
+        return Reply("Напомню про утренние оценки: пять чисел от 0 до 10 — физическая и психологическая энергия, "
+                     "настроение, мотивация, рабочий стресс.", [[("Оценить по очереди", "survey:step"), ("Позже", "survey:later")]])
+
+    async def _build_pregym(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:
+        plan = await F.current_plan(s, now.date())
+        if plan is None or not plan.mode.startswith("gym"):
+            return None
+        done = (
+            await s.execute(
+                select(TrainingSession).where(TrainingSession.local_date == now.date(),
+                                              TrainingSession.status.in_(("active", "done", "cancelled")))
+            )
+        ).first()
+        if done:
+            return None
+        return Reply(f"Через час зал ({self.coach.training_time(await self.coach.ctx(s, now))}). Как силы сейчас, от 0 до 10? "
+                     "Если меньше 5 — заменим на прогулку.",
+                     [[("Иду в зал", "gym:go"), ("Изменить план", "plan:change")]])
+
+    async def _build_sleep(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:
+        if prefs.get("day_closed") == now.date().isoformat():
+            return None
+        c = await self.coach.ctx(s, now)
+        bed, wind = self.coach.bedtime(c, now.date())
+        if clock.at(now.date(), bed) < now and bed > time(12, 0):
+            return None
+        return Reply(f"Пора закругляться: в {wind.strftime('%H:%M')} заканчиваем дела, в {bed.strftime('%H:%M')} отбой.")
+
+    # -------------------------------------------------------------- запуск
+
+    def start(self, prefs_reminders: dict[str, Any]) -> AsyncIOScheduler:
+        sch = AsyncIOScheduler(timezone=clock.TZ)
+        for kind, cfg in prefs_reminders.items():
+            t = clock.parse_hhmm(cfg.get("time", "09:15"))
+            trig = CronTrigger(hour=t.hour, minute=t.minute, day_of_week=WEEKDAYS.get(kind, "*"), timezone=clock.TZ)
+            sch.add_job(self.run, trig, args=[kind], id=kind, replace_existing=True,
+                        misfire_grace_time=int(GRACE.get(kind, timedelta(hours=1)).total_seconds()), coalesce=True)
+        # Garmin: обновление перед брифингом и днём; связывание ручных отчётов с появившимися записями
+        sch.add_job(self.garmin_tick, CronTrigger(hour="8,13,18,22", minute=50, timezone=clock.TZ),
+                    id="garmin", replace_existing=True, coalesce=True)
+        sch.start()
+        self.scheduler = sch
+        return sch
+
+    async def garmin_tick(self) -> None:
+        if self.coach.garmin_sync is None:
+            return
+        async with session_scope() as s:
+            if not await repo.get_pref(s, "garmin_enabled"):
+                return
+        try:
+            await self.coach.garmin_sync.refresh_recent(days=3, force=False)
+        except Exception:
+            log.exception("garmin tick failed")
+            return
+        async with session_scope() as s:
+            await self.coach.link_pending_activities(s)
+
+    async def catch_up(self) -> list[tuple[str, str]]:
+        """После рестарта: прогнать задачи, чьё время сегодня уже прошло, но окно ещё не закрыто."""
+        out = []
+        now = clock.to_local(self.now_fn())
+        async with session_scope() as s:
+            rem = await repo.get_pref(s, "reminders") or {}
+        for kind, cfg in rem.items():
+            if not cfg.get("enabled"):
+                continue
+            if kind in WEEKDAYS and now.strftime("%a").lower()[:3] not in WEEKDAYS[kind]:
+                continue
+            planned = clock.at(now.date(), clock.parse_hhmm(cfg.get("time", "09:15")))
+            if planned <= now <= planned + GRACE.get(kind, timedelta(hours=1)):
+                out.append((kind, await self.run(kind, now)))
+        return out
+
+
+async def _noop(*_: Any) -> None:  # pragma: no cover
+    return None
+
+
+_ = (Checkin, Awaitable)
