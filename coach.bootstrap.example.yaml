@@ -30,7 +30,8 @@ profile:
 
 preferences:
   reminders:
-    briefing: {enabled: true, time: "09:15"}
+    sync: {enabled: true, time: "09:15"}
+    briefing: {enabled: true, time: "11:00"}
     charge: {enabled: true, time: "19:00"}
     nudge: {enabled: false, time: "12:30"}
     pregym: {enabled: false, time: "18:30"}

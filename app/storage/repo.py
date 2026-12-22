@@ -18,7 +18,8 @@ DEFAULT_PREFS: dict[str, Any] = {
     "garmin_write_enabled": False,
     "pause_until": None,  # ISO-дата, до которой бот молчит по своей инициативе
     "reminders": {
-        "briefing": {"enabled": True, "time": "09:15"},
+        "sync": {"enabled": True, "time": "09:15"},
+        "briefing": {"enabled": True, "time": "11:00"},
         "charge": {"enabled": True, "time": "19:00"},
         "nudge": {"enabled": False, "time": "12:30"},
         "pregym": {"enabled": False, "time": "18:30"},

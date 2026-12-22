@@ -45,6 +45,9 @@ async def prepare(start, **prefs) -> Sim:  # noqa: ANN001
         await repo.set_pref(s, "delivery_mode", "on")
         await repo.set_pref(s, "onboarded", True)
         await repo.set_pref(s, "privacy_shown", True)
+        rem = dict(await repo.get_pref(s, "reminders"))
+        rem["briefing"] = dict(rem["briefing"], time="09:15")  # сценарии написаны под сводку в 09:15
+        await repo.set_pref(s, "reminders", rem)
         for k, v in prefs.items():
             await repo.set_pref(s, k, v)
     return sim

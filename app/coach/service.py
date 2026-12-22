@@ -663,6 +663,8 @@ class Coach:
                       "останутся. Данные в Telegram и Garmin это не удаляет.")
             return r
         if intent == "charged":
+            if c.now.hour < 15 and "заря" not in text.lower() and c.prefs.get("garmin_enabled") and self.garmin_sync:
+                return await self.sync_now(c)  # утреннее «синхронизировал» — про сон, а не про вечернюю зарядку
             await repo.set_pref(c.s, "charged_on", c.today.isoformat())
             return "Отлично, зарядку и синхронизацию отметил."
         if intent == "help":
@@ -1212,7 +1214,7 @@ class Coach:
             f"Часовой пояс: {clock.TZ.key}. Тихие часы: 23:30–09:00 (только для моих инициатив).",
             f"Рассылка: {delivery}.",
         ]
-        names = {"briefing": "Утренний брифинг", "charge": "Зарядка и синхронизация", "nudge": "Повтор опроса",
+        names = {"sync": "Доброе утро и синхронизация сна", "briefing": "Утренний брифинг", "charge": "Зарядка и синхронизация", "nudge": "Повтор опроса",
                  "pregym": "Проверка перед залом (пн, ср, пт)", "sleep": "Напоминание про сон"}
         for k, label in names.items():
             r = rem.get(k) or {}
@@ -1301,6 +1303,12 @@ class Coach:
         text = f"Синхронизация: обновлено записей — {updated}."
         if errs:
             text += " Не прочитались: " + ", ".join(errs) + "."
+        if 5 <= c.now.hour < 15:
+            fresh = await F.garmin_freshness(c.s, c.today, True)
+            if fresh.has_today_sleep and fresh.sleep_today and fresh.sleep_today.value is not None:
+                text += f" Сон за эту ночь: {T.num((fresh.sleep_today.value / 3600).quantize(Decimal('0.1')))} ч."
+            else:
+                text += " Сна за эту ночь в Garmin пока нет."
         privacy = getattr(rep, "privacy_notice", None)
         if privacy and not c.prefs.get("garmin_server_privacy_shown"):
             text += "\n\nПояснение Geekist о данных:\n" + "\n".join("> " + ln for ln in str(privacy).splitlines())
@@ -1481,7 +1489,7 @@ class Coach:
             return await self._cb_delete(c, parts)
         if head == "start":
             if parts[1] == "ok":
-                return Reply("Отлично. Утром в 09:15 напишу первым, когда включим рассылку. Меню — внизу.")
+                return Reply("Отлично. Утром напишу первым, когда включим рассылку. Меню — внизу.")
             return await self.settings_view(c)
         if head == "gprev":
             return await self.garmin_preview(c, int(parts[1]))

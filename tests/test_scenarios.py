@@ -55,6 +55,9 @@ async def make_sim(start: datetime, coach: Coach | None = None, **prefs: Any) ->
         await repo.set_pref(s, "delivery_mode", "on")
         await repo.set_pref(s, "onboarded", True)
         await repo.set_pref(s, "privacy_shown", True)
+        rem = dict(await repo.get_pref(s, "reminders"))
+        rem["briefing"] = dict(rem["briefing"], time="09:15")  # сценарии написаны под сводку в 09:15
+        await repo.set_pref(s, "reminders", rem)
         for k, v in prefs.items():
             await repo.set_pref(s, k, v)
     return sim
@@ -491,6 +494,64 @@ async def test_export_has_no_secrets(sims):
         assert bad not in blob
 
 
+class _SleepSync:
+    """Поддельная синхронизация: сон за сегодня появляется, когда задан sleep."""
+
+    def __init__(self) -> None:
+        self.sleep: Decimal | None = None
+        self.calls = 0
+
+    async def refresh_recent(self, *a: Any, **k: Any) -> Any:
+        self.calls += 1
+        if self.sleep is not None:
+            async with session_scope() as s:
+                s.add(MetricSample(metric="sleep_seconds", value=self.sleep, metric_date=WED,
+                                   source="garmin", completeness="complete"))
+        return type("Rep", (), {"updated": {"sleep": 1}, "errors": {}, "privacy_notice": None})()
+
+
+async def _default_briefing_time() -> None:
+    async with session_scope() as s:
+        await repo.set_pref(s, "reminders", repo.DEFAULT_PREFS["reminders"])
+
+
+async def test_morning_sync_then_briefing_at_eleven(sims):
+    sync = _SleepSync()
+    sim = await sims(at(WED, "09:15"), Coach(garmin_sync=sync), garmin_enabled=True, garmin_privacy_shown=True)
+    await _default_briefing_time()
+    assert await sim.jobs.catch_up() == [("sync", "sent")]
+    msg = sim.last()
+    assert msg.text.startswith("Доброе утро") and "Garmin Connect" in msg.text and "11:00" in msg.text
+    assert await sim.jobs.catch_up() == []
+    sync.sleep = Decimal(25920)
+    sim.wait(10)
+    assert "7,2 ч" in texts(await sim.press("Синхронизировал"))
+    sync.sleep = None
+    sim.at("11:00")
+    assert await sim.jobs.catch_up() == [("briefing", "sent")]
+    assert "7,2 ч" in sim.last().text
+
+
+async def test_morning_sync_when_sleep_already_there(sims):
+    sync = _SleepSync()
+    sync.sleep = Decimal(25920)
+    sim = await sims(at(WED, "09:15"), Coach(garmin_sync=sync), garmin_enabled=True, garmin_privacy_shown=True)
+    assert await sim.job("sync") == "sent"
+    assert "уже подтянулся" in sim.last().text and not labels([sim.last()])
+
+
+async def test_morning_sync_silent_without_garmin(sims):
+    sim = await sims(at(WED, "09:15"))
+    assert await sim.job("sync") == "nothing"
+
+
+async def test_morning_synced_text_keeps_evening_reminder(sims):
+    sim = await sims(at(WED, "09:20"), Coach(garmin_sync=_SleepSync()), garmin_enabled=True, garmin_privacy_shown=True)
+    assert "Синхронизация" in texts(await sim.say("синхронизировал"))
+    sim.at("19:00")
+    assert await sim.job("charge") == "sent"
+
+
 async def test_garmin_privacy_shown_before_first_read(sims):
     calls: list[str] = []
 
@@ -643,7 +704,7 @@ async def test_server_error_on_send_is_unknown(sims):
     sim = await sims(at(WED, "09:15"))
     sim.fail_next_send = TelegramServerError(method=SendMessage(chat_id=1, text="x"), message="Bad Gateway")
     assert await sim.job("briefing") == "unknown"
-    assert await sim.jobs.catch_up() == []
+    assert "briefing" not in dict(await sim.jobs.catch_up())
 
 
 async def test_pending_slot_is_freed_after_crash(sims):

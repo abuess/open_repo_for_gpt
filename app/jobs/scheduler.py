@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 
 # Сколько после планового времени задача ещё актуальна (при запуске после простоя)
 GRACE = {
+    "sync": timedelta(minutes=90),
     "briefing": timedelta(hours=4),
     "charge": timedelta(hours=3),
     "nudge": timedelta(hours=3),
@@ -119,6 +120,20 @@ class Jobs:
         return result
 
     # -------------------------------------------------------------- построители сообщений
+
+    async def _build_sync(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:
+        """Доброе утро: попросить открыть Garmin Connect. Если сон уже пришёл сам — не просим."""
+        if not prefs.get("garmin_enabled"):
+            return None
+        if self.coach.garmin_ready(prefs):
+            await self.coach._garmin_refresh(force=False)
+        fresh = await F.garmin_freshness(s, now.date(), True)
+        brief = (prefs.get("reminders") or {}).get("briefing") or {}
+        tail = f" В {brief['time']} сверимся по плану на день." if brief.get("enabled") and brief.get("time") else ""
+        if fresh.has_today_sleep:
+            return Reply("Доброе утро! Сон уже подтянулся из Garmin." + tail)
+        return Reply("Доброе утро! Синхронизируй сон: открой Garmin Connect и дождись обновления." + tail,
+                     [[("Синхронизировал", "garmin:sync")]])
 
     async def _build_briefing(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:
         cur = await F.current_checkin(s, now.date())
