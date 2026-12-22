@@ -25,13 +25,16 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from app.domain import clock
+
 
 class Base(DeclarativeBase):
     type_annotation_map = {dict[str, Any]: JSONB, list[Any]: JSONB}
 
 
 def _now_col() -> Mapped[datetime]:
-    return mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # Время ставит приложение (по часам тренера, их подменяет симулятор); server_default — запасной.
+    return mapped_column(DateTime(timezone=True), default=lambda: clock.now(), server_default=func.now(), nullable=False)
 
 
 # --- Профиль и настройки ---------------------------------------------------------------

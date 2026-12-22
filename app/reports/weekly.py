@@ -148,7 +148,10 @@ def render_weekly(r: WeeklyReport, labels: dict[str, str]) -> str:
     """Форматирует факты отчёта без рекомендаций."""
     start, end = r.period
     lines = [f"Неделя {start:%d.%m.%Y} — {end:%d.%m.%Y}"]
+    empty = [labels.get(m.metric, m.metric) for m in r.metrics if m.coverage == 0]
     for m in r.metrics:
+        if m.coverage == 0:
+            continue
         label = labels.get(m.metric, m.metric)
         unit = " ч" if m.metric in ("sleep", "sleep_hours", "sleep_h") else ""
         average = "нет данных" if m.mean is None else f"{_number(m.mean)}{unit} в среднем"
@@ -173,9 +176,15 @@ def render_weekly(r: WeeklyReport, labels: dict[str, str]) -> str:
         if body.waist_change is not None:
             waist += f", с прошлого замера {_number(body.waist_change, True)} см"
         lines.append(waist + ".")
+    if empty:
+        lines.append("Нет данных за неделю: " + ", ".join(empty) + ".")
     t = r.training
-    lines.append(
-        f"Зал: запланировано {t.planned}, выполнено {t.done}, частично {t.partial}, "
-        f"перенесено {t.moved}, отменено {t.cancelled}, без отчёта {t.no_report}."
-    )
+    if t.planned == 0:
+        lines.append("Зал: на неделе не было запланированных тренировок.")
+    else:
+        parts = [f"выполнено {t.done}"] + [
+            f"{name} {n}" for name, n in (("частично", t.partial), ("перенесено", t.moved),
+                                          ("отменено", t.cancelled), ("без отчёта", t.no_report)) if n
+        ]
+        lines.append(f"Зал: из {t.planned} запланированных " + ", ".join(parts) + ".")
     return "\n".join(lines)

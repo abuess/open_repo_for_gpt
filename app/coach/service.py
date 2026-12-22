@@ -485,6 +485,8 @@ class Coach:
         go = "gym_go" in intents
         done = "gym_done" in intents
         for it in intents:
+            if it == "greeting" and (handled or replan or go or done or len(intents) > 1):
+                continue
             r = await self._simple_intent(c, it, text)
             if r is not None:
                 if isinstance(r, Reply):
@@ -496,8 +498,10 @@ class Coach:
                     after.append(r)
                 handled = True
 
-        # Перепланирование
+        # Перепланирование (после «закончил» план дня не пересчитываем: ощущения идут в отчёт)
         plan_line = ""
+        if done and not go:
+            replan = False
         if replan or go:
             dec = decide(await self.day_inputs(c, minutes_available=minutes, **over) if minutes is not None
                          else await self.day_inputs(c, **over))
@@ -520,7 +524,9 @@ class Coach:
                     state.append(f"физическая энергия {cur.scores['physical']}/10")
                 if cur.scores.get("work_stress", 0) >= 7:
                     state.append(f"стресс {cur.scores['work_stress']}/10")
-                if state and replan_reason in ("оценки", "вечернее уточнение"):
+                if over.get("skip_requested"):
+                    plan_line = "Понял, зал сегодня отменяю. Пропуск не компенсируем. "
+                elif state and replan_reason in ("оценки", "вечернее уточнение"):
                     plan_line = "Сегодня " + ", ".join(state) + ". "
                 plan_line += self.plan_text(c, plan)
                 if replan_reason == "оценки":
@@ -558,7 +564,9 @@ class Coach:
         if intent == "pause":
             until = self._pause_until(c, text)
             await repo.set_pref(c.s, "pause_until", until.isoformat())
-            return f"Пауза до {clock.human_date(until, c.today)} включительно: первым писать не буду. Сам пиши в любое время."
+            resume = until + timedelta(days=1)
+            return (f"Хорошо, первым не пишу до {clock.human_date(resume, c.today)} — тогда снова пришлю утренний брифинг. "
+                    "Сам пиши в любое время; «снять паузу» — вернуть раньше.")
         if intent == "resume":
             await repo.set_pref(c.s, "pause_until", None)
             return "Паузу снял, утренний брифинг снова приходит."
@@ -580,7 +588,7 @@ class Coach:
         if intent == "gym_swap":
             return await self.swap_menu(c)
         if intent == "greeting":
-            return None
+            return await self.today_summary(c)
         return None
 
     def _pause_until(self, c: Ctx, text: str) -> date:
