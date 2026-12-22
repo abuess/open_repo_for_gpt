@@ -267,9 +267,9 @@ class Coach:
     # ------------------------------------------------------------------ утренний брифинг
 
     async def briefing(self, s: AsyncSession, now: datetime | None = None, refresh: bool = True) -> Reply | None:
-        if refresh:
-            await self._garmin_refresh(force=False)
         c = await self.ctx(s, now)
+        if refresh and self.garmin_ready(c.prefs):
+            await self._garmin_refresh(force=False)
         await self._close_stale_commitments(c)
         cur = await F.current_checkin(s, c.today)
         name = c.profile.get("name") or ""
@@ -343,6 +343,10 @@ class Coach:
             .values(status="no_report")
         )
 
+    def garmin_ready(self, prefs: dict[str, Any]) -> bool:
+        """Читать Garmin можно только после пояснения о данных и при включённом подключении."""
+        return bool(self.garmin_sync is not None and prefs.get("garmin_enabled") and prefs.get("garmin_privacy_shown"))
+
     async def _garmin_refresh(self, force: bool) -> Any:
         if self.garmin_sync is None:
             return None
@@ -388,12 +392,15 @@ class Coach:
             return await self.finalize(c, Reply(T.SEVERE))
 
         target = c.today
+        link = None
         if reply_to:
             link = await repo.get_link(s, reply_to)
             if link is not None:
                 target = link.local_date
 
         survey = await repo.get_state(s, "survey", c.now)
+        if reply_to and link is not None and link.entity == "survey" and survey is None:
+            survey = {"date": target.isoformat(), "via_reply": True}
         clarify = await repo.get_state(s, "clarify", c.now)
         if clarify and (r := await self._answer_clarify(c, clarify, text)):
             return r
@@ -416,7 +423,7 @@ class Coach:
             acks.append(msg)
             handled = True
             if target == c.today:
-                replan, replan_reason = True, "оценки"
+                replan, replan_reason = True, replan_reason or "оценки"
                 if survey and (await F.current_checkin(s, c.today)).complete:
                     await repo.clear_state(s, "survey")
         elif sleep_h is not None:
@@ -424,11 +431,11 @@ class Coach:
             acks.append(f"Сон {T.num(sleep_h)} ч записал.")
             handled = True
             if target == c.today:
-                replan, replan_reason = True, "сон"
+                replan, replan_reason = True, replan_reason or "сон"
         if energy is not None and not (sc and sc.physical is not None):
             await self._save_energy_update(c, energy)
             acks.append(f"Энергию обновил: {energy}/10.")
-            handled, replan, replan_reason = True, True, "вечернее уточнение"
+            handled, replan, replan_reason = True, True, replan_reason or "вечернее уточнение"
 
         # 2) Прогулка
         walk = P.parse_walk(text)
@@ -461,20 +468,20 @@ class Coach:
         dur = P.parse_available_minutes(text)
         if dur is not None:
             minutes = dur
-            handled, replan, replan_reason = True, True, f"есть {dur} минут"
+            handled, replan, replan_reason = True, True, replan_reason or f"есть {dur} минут"
 
         # 7) Намерения
         if "pain" in intents:
             over["pain"] = True
-            replan, replan_reason = True, "дискомфорт"
+            replan, replan_reason = True, replan_reason or "дискомфорт"
             handled = True
         if "no_energy" in intents and energy is None and not (sc and sc.physical is not None):
             over["physical"] = min((await F.current_checkin(s, c.today)).scores.get("physical", 3), 3)
             await self._save_energy_update(c, over["physical"])
-            replan, replan_reason, handled = True, "нет сил", True
+            replan, replan_reason, handled = True, replan_reason or "нет сил", True
         if "gym_skip" in intents:
             over["skip_requested"] = True
-            replan, replan_reason, handled = True, "зал отменён", True
+            replan, replan_reason, handled = True, replan_reason or "зал отменён", True
         go = "gym_go" in intents
         done = "gym_done" in intents
         for it in intents:
@@ -1113,6 +1120,8 @@ class Coach:
     async def sync_now(self, c: Ctx) -> Reply:
         if not c.prefs.get("garmin_enabled") or self.garmin_sync is None:
             return Reply("Garmin не подключён. Пока работаю по твоим ответам.")
+        if not c.prefs.get("garmin_privacy_shown"):
+            return Reply(T.GARMIN_PRIVACY, [[_btn("Понятно, читать", "garmin:ok"), _btn("Не сейчас", "garmin:no")]])
         rep = await self._garmin_refresh(force=True)
         if rep is None:
             return Reply("Garmin сейчас не ответил. Опрос и ручной дневник работают как обычно.")
@@ -1123,9 +1132,9 @@ class Coach:
         if errs:
             text += " Не прочитались: " + ", ".join(errs) + "."
         privacy = getattr(rep, "privacy_notice", None)
-        if privacy and not c.prefs.get("garmin_privacy_shown"):
-            text += "\n\n" + str(privacy)
-            await repo.set_pref(c.s, "garmin_privacy_shown", True)
+        if privacy and not c.prefs.get("garmin_server_privacy_shown"):
+            text += "\n\nПояснение Geekist о данных:\n" + "\n".join("> " + ln for ln in str(privacy).splitlines())
+            await repo.set_pref(c.s, "garmin_server_privacy_shown", True)
         return Reply(text)
 
     # ------------------------------------------------------------------ исправления, экспорт, удаление
@@ -1241,6 +1250,12 @@ class Coach:
             return Reply("Связал тренировку с записью Garmin.")
         if head == "garmin" and parts[1] == "sync":
             return await self.sync_now(c)
+        if head == "garmin" and parts[1] == "ok":
+            await repo.set_pref(c.s, "garmin_privacy_shown", True)
+            c.prefs["garmin_privacy_shown"] = True
+            return await self.sync_now(c)
+        if head == "garmin" and parts[1] == "no":
+            return Reply("Хорошо, Garmin не читаю. Работаю по твоим ответам; подключить можно в «Настройках».")
         if head == "rep":
             return await self.weekly(c)
         if head == "fix":

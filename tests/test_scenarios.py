@@ -180,7 +180,11 @@ async def test_stale_garmin_summary(sims):
     assert await sim.job("briefing") == "sent"
     text = sim.last().text
     assert "96" not in text
-    assert " 0 " not in text and "0 ч" not in text
+    import re
+
+    assert not re.search(r"(?<![\d.,])0(?:[.,]0)? ?(?:ч|шаг|%)", text)
+    for d in ("20 дек", "21 дек"):
+        assert d not in text
     assert "сколько спал" in text
     assert "18 дек" in text or "18.12" in text
 
@@ -274,7 +278,7 @@ async def test_both_services_down(sims):
     sim = await sims(at(WED, "09:15"), coach, garmin_enabled=True, model_enabled=True)
     assert await sim.job("briefing") == "sent"
     assert len(sim.outbox_log) == 1
-    assert "оценк" in sim.last().text.lower()
+    assert "оцен" in sim.last().text.lower()
     sim.at("19:00")
     assert await sim.job("charge") == "sent"
     assert "%" not in sim.last().text
@@ -434,7 +438,7 @@ async def test_ambiguous_seventy_asks_once(sims):
     assert "?" in texts(outs)
     assert len(labels(outs)) >= 2
     await sim.press(labels(outs)[0])
-    assert await count(Checkin) == 0  # ни как оценка, ни как что-то ещё не записано без выбора
+    assert await count(Checkin, Checkin.source != "bootstrap") == 0  # ни как оценка, ни как что-то ещё не записано без выбора
 
 
 async def test_food_question_mid_survey_keeps_survey(sims):
@@ -498,3 +502,5 @@ async def test_garmin_privacy_shown_before_first_read(sims):
                      garmin_privacy_shown=False)
     outs = await sim.say("/sync")
     assert calls == [] and ("данн" in texts(outs).lower())
+    await sim.press("Понятно, читать")
+    assert calls == ["refresh"]

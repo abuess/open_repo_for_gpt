@@ -154,7 +154,7 @@ class Jobs:
         if self.coach.garmin_sync is None:
             return
         async with session_scope() as s:
-            if not await repo.get_pref(s, "garmin_enabled"):
+            if not self.coach.garmin_ready(await repo.all_prefs(s)):
                 return
         try:
             await self.coach.garmin_sync.refresh_recent(days=3, force=False)
