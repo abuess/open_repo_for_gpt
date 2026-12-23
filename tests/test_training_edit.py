@@ -206,3 +206,28 @@ def test_session_avoids_yesterday_muscles():
 def test_model_answer_is_limited_to_catalog():
     ops, missing = E.ops_from_model({"add": ["bench_press", "rm -rf"], "remove": "row", "not_found": ["бурпи"]})
     assert [o["keys"] for o in ops] == [["bench_press"]] and missing == ["бурпи"]
+
+
+@pytest.mark.parametrize(("keys", "title"), [
+    (["leg_curl", "leg_press_short", "glute_bridge", "plank"], "Ноги"),
+    (["leg_curl", "leg_press_short", "deadlift"], "Ноги и спина"),
+    (["chest_press", "triceps_pressdown"], "Грудь и трицепс"),
+    (["barbell_curl", "french_press"], "Руки"),
+    (["chest_press", "row", "shoulder_press"], "Верх тела"),
+    (["chest_press", "row", "leg_curl", "lat_pulldown"], "Full Body"),
+    (["dead_bug"], "Корпус"),
+    ([], "Силовая"),
+])
+def test_session_title(keys, title):
+    assert TR.session_title(keys) == title
+
+
+def test_focus_line():
+    def line(groups, exercises):
+        return E.focus_line([{"op": "focus", "groups": groups}], {"exercises": exercises})
+
+    assert line(["legs"], ["leg_curl"]) == "Тренировка на ноги."
+    assert line(list(E.UPPER), ["row"]) == "Тренировка на верх тела."
+    assert line(["biceps", "triceps", "legs"], ["db_curl"]) == "Тренировка на руки и ноги."
+    assert line(["legs"], ["row"]) == ""  # подобрать не вышло — не обещаем
+    assert E.focus_line([{"op": "sets", "n": 4}], {"exercises": ["row"]}) == ""

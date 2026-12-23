@@ -616,6 +616,19 @@ def describe_change(a: dict[str, Any], b: dict[str, Any]) -> str:
     return text[:1].upper() + text[1:] + "." if text else ""
 
 
+def focus_line(ops: list[dict[str, Any]], session: dict[str, Any]) -> str:
+    """Начало ответа на новую тренировку: «Тренировка на ноги.»"""
+    groups = next((o["groups"] for o in ops if o["op"] == "focus"), [])
+    if not any(group_of(k) in groups for k in session.get("exercises", []) if k in TR.CATALOG):
+        return ""
+    names = [GROUP_NAMES[g] for g in groups if g in GROUP_NAMES]
+    for whole, name in ((UPPER, "верх тела"), (("biceps", "triceps"), "руки")):
+        if set(whole) <= set(groups):
+            names = [name] + [GROUP_NAMES[g] for g in groups if g not in whole]
+            break
+    return f"Тренировка на {_join(names)}."
+
+
 def doubt(a: dict[str, Any], b: dict[str, Any], lim: Limits, minutes: int | None, no_scores: bool) -> str:
     """Одно сомнение, самое важное. Решение остаётся за владельцем."""
     added = [k for k in b.get("exercises", []) if k not in a.get("exercises", [])]

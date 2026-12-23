@@ -90,7 +90,8 @@ def workout_spec(planned: dict[str, Any], day: date, weights: dict[str, Any] | N
             step["weightKg"] = float(Decimal(str(weights[key])))
         # repeat у сервиса — минимум 2 раза
         steps += [{"type": "repeat", "times": sets, "steps": [step, dict(rest)]}] if sets >= 2 else [step, dict(rest)]
-    return {"name": f"Тренер: Full Body {day:%d.%m}", "sport": "strength_training", "steps": steps}
+    title = TR.session_title(planned.get("exercises", []))
+    return {"name": f"Тренер: {title} {day:%d.%m}", "sport": "strength_training", "steps": steps}
 
 
 def _num(v: Any) -> str:

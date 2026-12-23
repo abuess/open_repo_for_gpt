@@ -732,8 +732,9 @@ class Coach:
                 if changed and recent else ""
             if go and plan.mode.startswith("gym"):
                 if editing:
+                    created = (making and fresh) or (not old and "focus" in kinds)
                     sess_reply = await self._edit_session(c, plan, [o for o in edit.ops if o["op"] != "reset"],
-                                                          unclear=edit.unclear, note=note, show=changed)
+                                                          unclear=edit.unclear, note=note, show=changed, created=created)
                 else:
                     sess_reply = await self._start_session_plan(c, plan)
                     back = "Вернул исходный вариант." if "reset" in kinds and not making else ""
@@ -1011,8 +1012,9 @@ class Coach:
         return Reply(text, buttons, link=("session", sess.id, c.today))
 
     async def _edit_session(self, c: Ctx, plan: DailyPlan, ops: list[dict[str, Any]], *, unclear: list[str] | None = None,
-                            note: str = "", show: bool = False) -> Reply:
-        """Применить правки владельца к занятию: план дня и начатая сессия меняются вместе."""
+                            note: str = "", show: bool = False, created: bool = False) -> Reply:
+        """Применить правки владельца к занятию: план дня и начатая сессия меняются вместе.
+        created — тренировка новая: шаблона под ней владелец не видел, поэтому «добавил/убрал» не пишем."""
         sess = await F.active_session(c.s, c.today)
         going = not show and sess is not None and sess.status == "active" and bool((sess.planned or {}).get("exercises"))
         base = dict(sess.planned if going else plan.payload.get("session") or {})
@@ -1028,7 +1030,8 @@ class Coach:
             note = ""  # то же самое скажет doubt, если нагрузка выросла
         if note and "колено" not in doubt:
             doubt = ""  # одного сомнения достаточно
-        parts = [note, E.describe_change(base, out.session), doubt, *out.notes]
+        what = E.focus_line(ops, out.session) if created else E.describe_change(base, out.session)
+        parts = [note, what, doubt, *out.notes]
         rows: list[list[tuple[str, str]]] = []
         for x in missing:
             parts.append(f"Не нашёл в моём наборе: «{x}». Напиши другое упражнение или мышцу, например «добавь спину».")

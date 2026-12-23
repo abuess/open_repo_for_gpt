@@ -20,7 +20,7 @@ DAY = date(2026, 12, 23)
 PLANNED = {"warmup": "5 минут лёгкого велосипеда", "exercises": ["chest_press", "row", "dead_bug"], "sets": 2,
            "reps": "8–10", "rest_s": 90, "rir": 3}
 SPEC = workout_spec(PLANNED, DAY, {"chest_press": "42.5"})
-NAME = "Тренер: Full Body 23.12"
+NAME = "Тренер: Грудь и спина 23.12"
 
 
 def ok(payload):

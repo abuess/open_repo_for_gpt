@@ -1031,3 +1031,12 @@ async def test_model_finds_exercise_name(sims):
     assert "hyperextension" in (await planned_now())["exercises"] or not asked, texts(outs)
     outs = await sim.say("добавь тренажёр для поясницы")
     assert asked and "hyperextension" in (await planned_now())["exercises"]
+
+
+async def test_new_focused_workout_is_not_described_as_edit(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("Оценки 7 7 7 7 3")
+    outs = texts(await sim.say("Напиши тренировку на ноги"))
+    assert "Тренировка на ноги." in outs and "обавил" not in outs and "убрал" not in outs
+    # а правка показанного плана по-прежнему называет изменения
+    assert "Добавил: " in texts(await sim.say("добавь бицепс"))

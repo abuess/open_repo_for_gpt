@@ -229,6 +229,26 @@ def swap_for(key: str, restrictions: list[str], exclude: set[str],
     return None
 
 
+_TITLES = {"chest": "грудь", "back": "спина", "shoulders": "плечи", "biceps": "бицепс", "triceps": "трицепс",
+           "arms": "руки", "legs": "ноги"}
+
+
+def session_title(exercises: list[str]) -> str:
+    """Название занятия по основным мышцам: «Ноги», «Грудь и трицепс», «Верх тела», «Full Body».
+    Корпус — довесок к любой тренировке, поэтому называем его, только если больше ничего нет."""
+    main = [CATALOG[k].groups[0] for k in exercises if k in CATALOG]
+    groups = [g for g in main if g != "core"]
+    if not groups:
+        return "Корпус" if main else "Силовая"
+    if {"biceps", "triceps"} <= set(groups):
+        groups = ["arms" if g in ("biceps", "triceps") else g for g in groups]
+    order = sorted(dict.fromkeys(groups), key=lambda g: -groups.count(g))  # чего больше, то и первым
+    if len(order) > 2:
+        return "Full Body" if "legs" in order else "Верх тела"
+    text = " и ".join(_TITLES[g] for g in order)
+    return text[:1].upper() + text[1:]
+
+
 def render_session(plan: SessionPlan, per: dict | None = None) -> str:
     """per — свои подходы и повторы у отдельных упражнений (правки владельца)."""
     def title(e: Exercise) -> str:
