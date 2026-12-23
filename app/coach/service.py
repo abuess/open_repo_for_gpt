@@ -177,17 +177,25 @@ class Coach:
             if names:
                 out |= E.groups_in(", ".join(names))
             elif sess.status == "done":
-                out |= {E.group_of(k) for k in (sess.planned or {}).get("exercises", []) if k in TR.CATALOG}
+                out |= {g for k in (sess.planned or {}).get("exercises", []) if k in TR.CATALOG for g in TR.CATALOG[k].groups}
         turns = (await c.s.execute(select(ChatTurn).where(ChatTurn.local_date >= y)
                                    .order_by(desc(ChatTurn.id)).limit(60))).scalars().all()
         return out | E.yesterday_groups([(t.role, t.text, (t.local_date - c.today).days) for t in reversed(turns)])
 
+    @staticmethod
+    def _excluded(c: Ctx, pain: bool) -> list[str]:
+        """Исключения и личные разрешения. При дискомфорте разрешения на нагрузку колена не действуют."""
+        allowed = [k for k in c.profile.get("allowed_exercises") or []
+                   if not (pain and k in TR.CATALOG and TR.CATALOG[k].knee_load)]
+        return TR.with_allowed(c.profile.get("excluded_exercises"), allowed)
+
     async def _limits(self, c: Ctx) -> E.Limits:
+        pain = bool((await self.day_flags(c)).get("pain"))
         return E.Limits(
             restrictions=list(c.profile.get("restrictions") or []),
-            excluded=list(c.profile.get("excluded_exercises") or []),
+            excluded=self._excluded(c, pain),
             recent=await self.recent_groups(c),
-            pain=bool((await self.day_flags(c)).get("pain")),
+            pain=pain,
         )
 
     async def save_plan(self, c: Ctx, dec: Decision, reason: str, minutes: int | None = None, *,
@@ -1814,7 +1822,7 @@ class Coach:
             return Reply("Активного плана нет.")
         exs = list((sess.planned or {}).get("exercises", []))
         alt = TR.swap_for(key, list(c.profile.get("restrictions") or []), set(exs),
-                         list(c.profile.get("excluded_exercises") or []))
+                         (await self._limits(c)).excluded)
         if alt is None or key not in exs:
             return Reply("Подходящей замены нет — пропусти это упражнение.")
         op = {"op": "swap", "from": [key], "to": [alt.key], "force": True}

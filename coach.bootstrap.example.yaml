@@ -22,6 +22,9 @@ profile:
   training_template: full_body
   restrictions:
     - "Колено: без глубоких приседаний и выпадов, только движения без дискомфорта"
+  # Ключи упражнений из app/training/templates.py: что не предлагать и что можно, несмотря на ограничения
+  excluded_exercises: []
+  allowed_exercises: []
   # Что предложить на ужин, если модель недоступна
   meal_ideas:
     - "Курица 200 г + рис 150 г готового + овощи"

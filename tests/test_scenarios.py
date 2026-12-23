@@ -953,7 +953,7 @@ async def test_edit_questions_and_buttons(sims):
     assert "Что именно убрать?" in texts(outs)
     await sim.press("горизонтальная тяга")
     assert "row" not in (await planned_now())["exercises"]
-    outs = await sim.say("добавь становую")
+    outs = await sim.say("добавь тягу к подбородку")
     assert "Не нашёл в моём наборе" in texts(outs)
     outs = await sim.say("замени сгибание ног сидя на бицепс")
     assert "barbell_curl" in (await planned_now())["exercises"]
@@ -987,6 +987,18 @@ async def test_pain_stays_a_hard_limit(sims):
     assert "дискомфорт" in texts(outs)
     assert "Остановимся" in texts(await sim.say("боль в груди"))
     assert "повторов" not in texts(await sim.say("иду в зал"))
+
+
+async def test_allowed_exercises_from_profile(sims):
+    sim = await sims(at(WED, "12:00"))
+    async with session_scope() as s:
+        await repo.new_profile_version(s, WED, {"allowed_exercises": ["leg_press_short", "leg_extension"]}, "тест")
+    await sim.say("Оценки 7 7 7 7 3")
+    await sim.say("составь тренировку на ноги")
+    assert "leg_press_short" in (await planned_now())["exercises"]
+    await sim.say("болит колено")  # разрешение не действует, пока есть дискомфорт
+    await sim.say("иду в зал")
+    assert not {"leg_press_short", "leg_extension"} & set((await planned_now())["exercises"])
 
 
 async def test_yesterday_workout_changes_today(sims):

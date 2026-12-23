@@ -48,6 +48,8 @@ GARMIN_EXERCISES: dict[str, tuple[str, str | None]] = {
     "leg_extension": ("CRUNCH", "WEIGHTED_LEG_EXTENSIONS"),
     "romanian_deadlift": ("DEADLIFT", "ROMANIAN_DEADLIFT"),
     "hip_thrust": ("HIP_RAISE", "BARBELL_HIP_THRUST_WITH_BENCH"),
+    "barbell_row": ("ROW", "BENT_OVER_ROW_WITH_BARBELL"),
+    "deadlift": ("DEADLIFT", "BARBELL_DEADLIFT"),
     "cable_crunch": ("CRUNCH", "CABLE_CRUNCH"),
 }
 TIMED = {"plank": 30}  # держим по времени, а не на повторы

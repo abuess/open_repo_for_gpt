@@ -76,8 +76,8 @@ def test_not_an_edit(text):
     assert p.ops == [] and p.unclear == []
 
 
-@pytest.mark.parametrize("text", ["добавь становую тягу", "добавь кардио", "добавь подъём ног",
-                                  "замени жим в тренажёре на становую"])
+@pytest.mark.parametrize("text", ["добавь тягу к подбородку", "добавь кардио", "добавь подъём ног",
+                                  "замени жим в тренажёре на пуловер"])
 def test_unknown_exercise_is_not_replaced_silently(text):
     p = E.parse_edit(text)
     assert p.ops == [] and len(p.unclear) == 1
@@ -142,6 +142,23 @@ def test_excluded_needs_yes_and_knee_gets_warning():
     forced = E.apply_ops(base(), [{"op": "add", "keys": ["squat"], "groups": [], "force": True}], lim)
     assert "squat" in forced.session["exercises"]
     assert "колено" in E.doubt(base(), forced.session, lim, 90, True)
+
+
+def test_profile_permission_beats_exclusion_and_knee():
+    excluded = TR.with_allowed(["pull_up", "squat"], ["assisted_pullup", "leg_press_short"])
+    banned = TR.excluded_keys(excluded)
+    assert TR.allowed(TR.CATALOG["assisted_pullup"], KNEE, banned) and TR.allowed(TR.CATALOG["leg_press_short"], KNEE, banned)
+    assert not TR.allowed(TR.CATALOG["leg_extension"], KNEE, banned) and not TR.allowed(TR.CATALOG["squat"], [], banned)
+    out = change(base(), "тренировку хочу на ноги", E.Limits(KNEE, excluded))
+    assert "leg_press_short" in out.session["exercises"] and "squat" not in out.session["exercises"]
+    assert "колено" not in E.doubt(base(), out.session, E.Limits(KNEE, excluded), 90, True)  # уже разрешено
+
+
+def test_deadlift_and_barbell_row():
+    assert E.parse_edit("добавь становую и тягу штанги в наклоне").ops[0]["keys"] == ["deadlift"]
+    assert [r.keys for r in E.find_refs("становая, тяга штанги в наклоне, тяга блока")][:2] == [("deadlift",), ("barbell_row",)]
+    # становая нагружает и ноги: после дня ног сама в план не попадёт
+    assert "deadlift" not in TR.pick_more(["row", "lat_pulldown", "barbell_row", "db_row"], 12, [], [], {"legs"}, only_fresh=True)
 
 
 def test_pain_blocks_growth_only():

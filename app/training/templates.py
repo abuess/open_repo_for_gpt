@@ -53,6 +53,8 @@ CATALOG: dict[str, Exercise] = {
         Exercise("leg_extension", "разгибание ног", "тренажёр", ("legs",), knee_load=True, swaps=("leg_curl",)),
         Exercise("romanian_deadlift", "румынская тяга", "штанга", ("legs",), swaps=("hyperextension",)),
         Exercise("hip_thrust", "ягодичный мост со штангой", "штанга", ("legs",), swaps=("glute_bridge",)),
+        Exercise("barbell_row", "тяга штанги в наклоне", "штанга", ("back",), swaps=("db_row", "row")),
+        Exercise("deadlift", "становая тяга", "штанга", ("back", "legs"), swaps=("hyperextension", "barbell_row")),
         Exercise("cable_crunch", "скручивания на блоке", "блок", ("core",), swaps=("dead_bug",)),
     )
 }
@@ -64,9 +66,9 @@ TEMPLATES: dict[str, tuple[str, ...]] = {
 # Из чего выбирать, когда просят мышцу, а не упражнение. Порядок — предпочтение.
 POOL: dict[str, tuple[str, ...]] = {
     "chest": ("chest_press", "butterfly", "bench_press", "incline_db_press", "db_press", "pushup"),
-    "back": ("row", "lat_pulldown", "db_row", "machine_row", "assisted_pullup"),
-    "legs": ("leg_curl", "glute_bridge", "calf_raise", "hyperextension", "hip_thrust", "romanian_deadlift",
-             "leg_press_short", "leg_extension", "squat", "lunge", "lying_curl"),
+    "back": ("row", "lat_pulldown", "barbell_row", "db_row", "deadlift", "machine_row", "assisted_pullup"),
+    "legs": ("leg_curl", "leg_press_short", "glute_bridge", "leg_extension", "calf_raise", "hyperextension", "hip_thrust",
+             "romanian_deadlift", "squat", "lunge", "lying_curl"),
     "shoulders": ("shoulder_press", "lateral_raise", "face_pull", "db_shoulder"),
     "core": ("plank", "dead_bug", "cable_crunch"),
     "biceps": ("barbell_curl", "hammer_curl", "db_curl"),
@@ -124,10 +126,18 @@ def excluded_keys(excluded: list[str] | None) -> set[str]:
         k = str(k).strip()
         out.add(k)
         out.update(ALIASES.get(k, ()))
-    return out
+    return out - {k[1:] for k in out if k.startswith("+")}
+
+
+def with_allowed(excluded: list[str] | None, allowed_keys: list[str] | None) -> list[str]:
+    """Личные разрешения профиля (allowed_exercises) в одном списке с исключениями: «+ключ».
+    Разрешённое упражнение доступно, даже если его закрывает исключение или осторожность с коленом."""
+    return [*(excluded or []), *(f"+{str(k).strip()}" for k in allowed_keys or [])]
 
 
 def allowed(ex: Exercise, restrictions: list[str], excluded: set[str] | None = None) -> bool:
+    if excluded and f"+{ex.key}" in excluded:
+        return True
     if excluded and ex.key in excluded:
         return False
     return not (ex.knee_load and knee_limited(restrictions))
@@ -149,6 +159,7 @@ def pick_more(current: list[str], n: int, restrictions: list[str], excluded: lis
             if only_fresh and g in tired:
                 continue
             key = next((k for k in POOL[g] if k not in current and k not in out
+                        and not tired.intersection(CATALOG[k].groups[1:])
                         and allowed(CATALOG[k], restrictions, banned)), None)
             if key:
                 out.append(key)
@@ -174,7 +185,7 @@ def build_session(template: str, minutes: int, intensity: str, restrictions: lis
             pool.append(ex)
     tired = tired_groups(recent)
     if tired:
-        fresh = [e.key for e in pool if e.groups[0] not in tired]
+        fresh = [e.key for e in pool if not tired.intersection(e.groups)]
         fresh += pick_more(fresh, len(pool) - len(fresh), restrictions, excluded, recent, only_fresh=True)
         # Вчера было всё тело — выбирать не из чего, оставляем шаблон
         tired = tired if len(fresh) >= 3 else set()

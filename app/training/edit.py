@@ -34,12 +34,14 @@ _EXERCISES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (r"тяг\w* (?:верхн|вертикальн)\w*(?: блок\w*)?|верхн\w* блок\w*|вертикальн\w* (?:тяг|блок)\w*",
      ("lat_pulldown",)),
     (r"тяг\w* (?:горизонтальн|нижн)\w*(?: блок\w*)?|горизонтальн\w* (?:тяг|блок)\w*|нижн\w* блок\w*", ("row",)),
+    (r"станов\w*(?: тяг\w*)?|тяг\w* станов\w*|тяг\w* штанг\w* с пола", ("deadlift",)),
+    (r"тяг\w* штанг\w*(?: в наклоне)?", ("barbell_row",)),
     (r"тяг\w* гантел\w*(?: в наклоне)?(?: с опорой)?", ("db_row",)),
     (r"тяг\w* в (?:рычажн\w* )?тренажер\w*|рычажн\w* тяг\w*", ("machine_row",)),
     (r"тяг\w* к лиц\w*|фейс ?пул\w*|face pull", ("face_pull",)),
     (r"румынск\w*(?: тяг\w*)?|мертв\w* тяг\w*", ("romanian_deadlift",)),
     (r"тяг(?:а|у|и|ой|е|ам|ами)?\b",
-     ("row", "lat_pulldown", "db_row", "machine_row", "face_pull", "romanian_deadlift")),
+     ("row", "lat_pulldown", "barbell_row", "db_row", "machine_row", "deadlift", "face_pull", "romanian_deadlift")),
     (r"сгибани\w* ног леж\w*", ("lying_curl",)),
     (r"сгибани\w* ног(?: сидя)?", ("leg_curl",)),
     (r"разгибани\w* ног", ("leg_extension",)),
@@ -64,10 +66,9 @@ _EXERCISES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 # Узнаём, но в каталоге их нет: похожим не подменяем, для вчерашней нагрузки знаем мышцы.
 _UNKNOWN: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (r"станов\w*(?: тяг\w*)?|тяг\w* станов\w*", ("back", "legs")),
     (r"подъем\w* (?:ног|колен)\w*(?: в висе)?", ("core",)),
     (r"разводк\w*(?: гантел\w*)?(?: леж\w*)?|пуловер\w*", ("chest",)),
-    (r"тяг\w* (?:штанг\w*|к подбородк\w*)(?: в наклоне)?", ("back",)),
+    (r"тяг\w* (?:штанг\w* )?к подбородк\w*", ("shoulders",)),
 )
 UPPER = ("chest", "back", "shoulders", "biceps", "triceps")
 _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -121,7 +122,7 @@ def groups_in(text: str) -> set[str]:
     """Группы мышц, о которых говорит текст: по названиям мышц и упражнений."""
     out: set[str] = set()
     for r in find_refs(text):
-        out.update(r.groups or r.unknown or (group_of(r.keys[0]),))
+        out.update(r.groups or r.unknown or TR.CATALOG[r.keys[0]].groups)
     return out
 
 
@@ -200,7 +201,7 @@ _ASKING = re.compile(r"\b(?:почему|зачем|сколько|стоит л
 _WISH = re.compile(r"\b(?:давай|сделай|сделаем|хочу|можно|надо|нужно|поставь|пусть)\b")
 _RESET = re.compile(r"\bверни\b|\bкак было\b|\bзаново\b|\bс нуля\b")
 _OTHER = re.compile(r"\b(?:друг(?:ую|ие|ой)|нов(?:ую|ый)|ин(?:ую|ые)) (?:тренировк\w*|упражнени\w*|план|вариант)")
-_HINT = re.compile(r"\b(?:бурпи|кранч|рывок|толчок|тяг|жим|сгиб|разгиб|подъем|мах|кроссовер|тренаж|штанг|гантел|станов|кардио|бег|"
+_HINT = re.compile(r"\b(?:бурпи|кранч|рывок|толчок|тяг|жим|сгиб|разгиб|подъем|мах|кроссовер|тренаж|штанг|гантел|кардио|бег|"
                    r"велосипед|дорожк|эллипс)\w*")
 _VERBS = {"add": "добавь", "rm": "убери", "swap": "замени"}
 _SPLIT = re.compile(r"[,;.!?\n]+|\bи\b|\bа\b|\bно\b")
@@ -619,11 +620,12 @@ def doubt(a: dict[str, Any], b: dict[str, Any], lim: Limits, minutes: int | None
     """Одно сомнение, самое важное. Решение остаётся за владельцем."""
     added = [k for k in b.get("exercises", []) if k not in a.get("exercises", [])]
     knee = [k for k in added if TR.CATALOG[k].knee_load]
+    knee = [k for k in knee if not TR.allowed(TR.CATALOG[k], lim.restrictions, TR.excluded_keys(lim.excluded))]
     if knee and TR.knee_limited(lim.restrictions):
         return (f"{TR.CATALOG[knee[0]].name.capitalize()} — нагрузка на колено: начни с лёгкого веса "
                 "и остановись при дискомфорте.")
-    if tired := [k for k in added if group_of(k) in lim.recent]:
-        return f"Вчера уже была нагрузка на {GROUP_NAMES[group_of(tired[0])]}, здесь веса бери полегче."
+    if tired := [g for k in added for g in TR.CATALOG[k].groups if g in lim.recent]:
+        return f"Вчера уже была нагрузка на {GROUP_NAMES[tired[0]]}, здесь веса бери полегче."
     need, total = estimate_minutes(b), total_sets(b)
     more = total > total_sets(a)
     if minutes and need > minutes + 10 and need > estimate_minutes(a):
@@ -641,7 +643,7 @@ def recent_line(groups: set[str], exercises: list[str]) -> str:
     if not names:
         return ""
     head = f"Вчера была нагрузка на {_join(names)}"
-    if not any(group_of(k) in groups for k in exercises if k in TR.CATALOG):
+    if not any(groups.intersection(TR.CATALOG[k].groups) for k in exercises if k in TR.CATALOG):
         return head + ", поэтому сегодня другие мышцы."
     return head + ": на эти мышцы бери веса полегче."
 
