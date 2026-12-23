@@ -477,7 +477,7 @@ def apply_ops(session: dict[str, Any], ops: list[dict[str, Any]], lim: Limits) -
         elif kind == "rm":
             hit = named(op)
             if not hit:
-                out.notes.append(f"В плане и так нет: {op.get('word') or 'такого упражнения'}.")
+                out.notes.append("Этого в плане и так нет.")
             elif len(hit) > 1 and op.get("keys"):
                 out.ask_remove += hit
             elif len(hit) == len(exs):
@@ -652,10 +652,11 @@ def extract_schema() -> dict[str, Any]:
     return {
         "type": "object",
         "properties": {
-            "add": {**keys, "description": "Ключи упражнений, которые просят добавить."},
+            "add": {**keys, "description": "Ключи упражнений, которые просят добавить. Если названа не техника, а мышца или "
+                                          "назначение («для поясницы»), выбери одно самое подходящее из каталога."},
             "remove": {**keys, "description": "Ключи упражнений из текущего плана, которые просят убрать."},
             "not_found": {"type": "array", "items": {"type": "string"},
-                          "description": "Упражнения, которых нет в каталоге. Не подменяй их похожими."},
+                          "description": "Конкретные упражнения, которых нет в каталоге. Не подменяй их похожими."},
         },
         "required": ["add", "remove", "not_found"],
         "additionalProperties": False,
