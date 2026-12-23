@@ -25,6 +25,7 @@ from app.storage.models import (
     Commitment,
     Confirmation,
     DailyPlan,
+    ExerciseSet,
     FoodEntry,
     FoodSnapshot,
     GarminActivity,
@@ -352,6 +353,49 @@ async def test_changed_preview_cannot_be_saved_with_old_confirmation(sims):
     await sim.callback(fresh)
     assert "уже использовано" in sim.last().text
     assert len(writer.created) == 1
+
+
+async def test_plan_goes_to_garmin_in_two_taps(sims):
+    writer = FakeWriter()
+    sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
+    outs = await sim.say("Оценки 7 7 7 7 3")
+    assert "Занести в Garmin" in labels(outs)  # кнопка сразу под планом дня, до «иду в зал»
+    preview = await sim.press("Занести в Garmin")
+    text = texts(preview)
+    assert "ещё не сохранено" in text and "Full Body 23.12" in text and "повторов" in text and writer.created == []
+    assert "Сохранил" in texts(await sim.press("Сохранить в Garmin"))
+    assert len(writer.created) == 1
+    # тот же план второй раз не создаётся
+    assert "уже сохранена" in texts(await sim.say("занеси тренировку в гармин"))
+    assert len(writer.created) == 1
+    # после замены упражнения — новый вариант с предупреждением о старом
+    async with session_scope() as s:
+        key = (await s.execute(select(TrainingSession))).scalar_one().planned["exercises"][0]
+    outs = await sim.callback(f"swap:{key}")
+    text = texts(await sim.say("занеси тренировку в гармин"))
+    assert "другой вариант" in text and len(writer.created) == 1
+
+
+async def test_garmin_uses_confirmed_working_weight(sims):
+    writer = FakeWriter()
+    sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
+    async with session_scope() as s:
+        old = TrainingSession(local_date=TUE, status="done", template="full_body", planned={})
+        s.add(old)
+        await s.flush()
+        s.add(ExerciseSet(session_id=old.id, position=1, exercise="жим в тренажёре", weight_kg=Decimal("42.5"), reps=8))
+    await _gym_session(sim)
+    assert "42,5 кг" in texts(await sim.press("Занести в Garmin"))
+    assert "Сохранил" in texts(await sim.press("Сохранить в Garmin"))
+
+
+async def test_garmin_text_without_gym_or_permission(sims):
+    sim = await sims(at(WED, "09:30"), Coach(garmin_writer=FakeWriter()), garmin_write_enabled=True)
+    assert "не запланирован" in texts(await sim.say("занеси тренировку в гармин"))
+    async with session_scope() as s:
+        await repo.set_pref(s, "garmin_write_enabled", False)
+    assert "выключено" in texts(await sim.say("занеси тренировку в гармин"))
+    assert "Занести в Garmin" not in labels(await sim.say("Оценки 7 7 7 7 3"))
 
 
 async def test_expired_confirmation(sims):

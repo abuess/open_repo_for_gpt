@@ -54,7 +54,7 @@ class GarminWriter:
             spec=payload["spec"], token=payload["token"], summary_text="",
             expires_at=datetime.fromisoformat(exp) if exp else None,
             spec_param=payload.get("spec_param") or "workout",
-            token_param=payload.get("token_param") or "confirmationToken",
+            token_param=payload.get("token_param") or "confirmation",
         )
         async with self.client_factory() as client:
             res = await create_workout(client, prev, confirmed=True)

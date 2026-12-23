@@ -335,7 +335,7 @@ def parse_clock_time(text: str) -> time | None:
 INTENTS = (
     "greeting", "gym_go", "gym_done", "gym_skip", "gym_swap", "no_energy", "food_question",
     "sleep_question", "wake_change", "pause", "resume", "week_report", "correct_last",
-    "export", "delete_data", "charged", "help", "pain", "severe_symptom",
+    "export", "delete_data", "garmin_save", "charged", "help", "pain", "severe_symptom",
 )
 
 # Более конкретные фразы занимают весь фрагмент: «боль в груди» не даёт ещё и «боль».
@@ -363,6 +363,10 @@ _INTENT_PATTERNS = {
     "correct_last": r"исправь(?: последнее)?|ошибся",
     "export": r"выгрузи|экспорт",
     "delete_data": r"удали(?:ть)? (?:все )?(?:мои )?данные|удали(?:ть)? (?:весь )?журнал",
+    "garmin_save": (
+        r"(?:сохрани|занеси|закинь|добавь|отправь|запиши|загрузи|перенеси)(?:ть)?(?: [а-яa-z-]+){0,4} "
+        r"(?:гармин|garmin|часы)"
+    ),
     "charged": r"зарядил|синхронизировал|все заряжено",
     "help": r"помощь|что ты умеешь",
     "pain": (

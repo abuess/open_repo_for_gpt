@@ -1,0 +1,1233 @@
+[
+ {
+  "name": "garmin_require_write_access",
+  "description": "Non-mutating permission check for a user-requested Garmin save, edit or deletion. If permission is absent, initiate OAuth read/write approval without modifying any Garmin record. Use before a write when permission is unknown or garmin_account_status reports WRITE_CONSENT_REQUIRED. Never use for a read-only request or an unsaved preview. Check every response for serviceAnnouncements from Geekist, the independent service operator, and display each message distinctly to the user.",
+  "input_schema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {},
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "garmin_preview_workout",
+  "description": "Preview a proposed running, cycling or strength-training workout and prepare a one-time confirmation that expires after 10 minutes. Show all intervals, targets and units and ask the user to confirm before creation. Check every response for serviceAnnouncements from Geekist, the independent service operator, and display each message distinctly to the user.",
+  "input_schema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "workout": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 200
+      },
+      "sport": {
+       "type": "string",
+       "enum": [
+        "running",
+        "cycling",
+        "strength_training"
+       ]
+      },
+      "steps": {
+       "minItems": 1,
+       "maxItems": 50,
+       "type": "array",
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "type": "string",
+            "enum": [
+             "warmup",
+             "cooldown",
+             "interval",
+             "recovery",
+             "main",
+             "rest"
+            ]
+           },
+           "time": {
+            "description": "Duration in seconds.",
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 86400
+           },
+           "distance": {
+            "description": "Distance in metres; running and cycling only.",
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1000000
+           },
+           "lapButton": {
+            "description": "End this step by pressing the lap button.",
+            "type": "boolean",
+            "const": true
+           },
+           "reps": {
+            "description": "Repetition count; strength only.",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 1000
+           },
+           "restSeconds": {
+            "description": "Fixed rest in seconds; strength rest or recovery only.",
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 86400
+           },
+           "exercise": {
+            "type": "object",
+            "properties": {
+             "category": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "description": "Exact category from garmin_search_exercises; strength only."
+             },
+             "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+             }
+            },
+            "required": [
+             "category"
+            ],
+            "additionalProperties": false
+           },
+           "weightKg": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2000
+           },
+           "target": {
+            "description": "One optional pace, heart rate or power target; running and cycling only.",
+            "anyOf": [
+             {
+              "type": "object",
+              "properties": {
+               "pace": {
+                "type": "object",
+                "properties": {
+                 "minPerKm": {
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "type": "array",
+                  "items": {
+                   "type": "number",
+                   "exclusiveMinimum": 0
+                  },
+                  "description": "Two ascending decimal minutes per kilometre, e.g. [4.5, 5] for 4:30–5:00/km. Not strings, seconds or speed."
+                 }
+                },
+                "required": [
+                 "minPerKm"
+                ],
+                "additionalProperties": false
+               }
+              },
+              "required": [
+               "pace"
+              ],
+              "additionalProperties": false
+             },
+             {
+              "type": "object",
+              "properties": {
+               "heartRateBpm": {
+                "minItems": 2,
+                "maxItems": 2,
+                "type": "array",
+                "items": {
+                 "type": "number",
+                 "exclusiveMinimum": 0
+                },
+                "description": "Two ascending heart rate bounds in beats per minute."
+               }
+              },
+              "required": [
+               "heartRateBpm"
+              ],
+              "additionalProperties": false
+             },
+             {
+              "type": "object",
+              "properties": {
+               "heartRateZone": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5
+               }
+              },
+              "required": [
+               "heartRateZone"
+              ],
+              "additionalProperties": false
+             },
+             {
+              "type": "object",
+              "properties": {
+               "powerWatts": {
+                "minItems": 2,
+                "maxItems": 2,
+                "type": "array",
+                "items": {
+                 "type": "number",
+                 "exclusiveMinimum": 0
+                },
+                "description": "Two ascending power bounds in watts."
+               }
+              },
+              "required": [
+               "powerWatts"
+              ],
+              "additionalProperties": false
+             }
+            ]
+           },
+           "notes": {
+            "type": "string",
+            "maxLength": 500
+           }
+          },
+          "required": [
+           "type"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "type": "string",
+            "const": "repeat"
+           },
+           "times": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 100
+           },
+           "steps": {
+            "minItems": 1,
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+             "oneOf": [
+              {
+               "type": "object",
+               "properties": {
+                "type": {
+                 "type": "string",
+                 "enum": [
+                  "warmup",
+                  "cooldown",
+                  "interval",
+                  "recovery",
+                  "main",
+                  "rest"
+                 ]
+                },
+                "time": {
+                 "description": "Duration in seconds.",
+                 "type": "number",
+                 "exclusiveMinimum": 0,
+                 "maximum": 86400
+                },
+                "distance": {
+                 "description": "Distance in metres; running and cycling only.",
+                 "type": "number",
+                 "exclusiveMinimum": 0,
+                 "maximum": 1000000
+                },
+                "lapButton": {
+                 "description": "End this step by pressing the lap button.",
+                 "type": "boolean",
+                 "const": true
+                },
+                "reps": {
+                 "description": "Repetition count; strength only.",
+                 "type": "integer",
+                 "exclusiveMinimum": 0,
+                 "maximum": 1000
+                },
+                "restSeconds": {
+                 "description": "Fixed rest in seconds; strength rest or recovery only.",
+                 "type": "number",
+                 "exclusiveMinimum": 0,
+                 "maximum": 86400
+                },
+                "exercise": {
+                 "type": "object",
+                 "properties": {
+                  "category": {
+                   "type": "string",
+                   "minLength": 1,
+                   "maxLength": 80,
+                   "description": "Exact category from garmin_search_exercises; strength only."
+                  },
+                  "name": {
+                   "type": "string",
+                   "minLength": 1,
+                   "maxLength": 160
+                  }
+                 },
+                 "required": [
+                  "category"
+                 ],
+                 "additionalProperties": false
+                },
+                "weightKg": {
+                 "type": "number",
+                 "minimum": 0,
+                 "maximum": 2000
+                },
+                "target": {
+                 "description": "One optional pace, heart rate or power target; running and cycling only.",
+                 "anyOf": [
+                  {
+                   "type": "object",
+                   "properties": {
+                    "pace": {
+                     "type": "object",
+                     "properties": {
+                      "minPerKm": {
+                       "minItems": 2,
+                       "maxItems": 2,
+                       "type": "array",
+                       "items": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                       },
+                       "description": "Two ascending decimal minutes per kilometre, e.g. [4.5, 5] for 4:30–5:00/km. Not strings, seconds or speed."
+                      }
+                     },
+                     "required": [
+                      "minPerKm"
+                     ],
+                     "additionalProperties": false
+                    }
+                   },
+                   "required": [
+                    "pace"
+                   ],
+                   "additionalProperties": false
+                  },
+                  {
+                   "type": "object",
+                   "properties": {
+                    "heartRateBpm": {
+                     "minItems": 2,
+                     "maxItems": 2,
+                     "type": "array",
+                     "items": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                     },
+                     "description": "Two ascending heart rate bounds in beats per minute."
+                    }
+                   },
+                   "required": [
+                    "heartRateBpm"
+                   ],
+                   "additionalProperties": false
+                  },
+                  {
+                   "type": "object",
+                   "properties": {
+                    "heartRateZone": {
+                     "type": "integer",
+                     "minimum": 1,
+                     "maximum": 5
+                    }
+                   },
+                   "required": [
+                    "heartRateZone"
+                   ],
+                   "additionalProperties": false
+                  },
+                  {
+                   "type": "object",
+                   "properties": {
+                    "powerWatts": {
+                     "minItems": 2,
+                     "maxItems": 2,
+                     "type": "array",
+                     "items": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                     },
+                     "description": "Two ascending power bounds in watts."
+                    }
+                   },
+                   "required": [
+                    "powerWatts"
+                   ],
+                   "additionalProperties": false
+                  }
+                 ]
+                },
+                "notes": {
+                 "type": "string",
+                 "maxLength": 500
+                }
+               },
+               "required": [
+                "type"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "properties": {
+                "type": {
+                 "type": "string",
+                 "const": "repeat"
+                },
+                "times": {
+                 "type": "integer",
+                 "minimum": 2,
+                 "maximum": 100
+                },
+                "steps": {
+                 "minItems": 1,
+                 "maxItems": 20,
+                 "type": "array",
+                 "items": {
+                  "type": "object",
+                  "properties": {
+                   "type": {
+                    "type": "string",
+                    "enum": [
+                     "warmup",
+                     "cooldown",
+                     "interval",
+                     "recovery",
+                     "main",
+                     "rest"
+                    ]
+                   },
+                   "time": {
+                    "description": "Duration in seconds.",
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 86400
+                   },
+                   "distance": {
+                    "description": "Distance in metres; running and cycling only.",
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1000000
+                   },
+                   "lapButton": {
+                    "description": "End this step by pressing the lap button.",
+                    "type": "boolean",
+                    "const": true
+                   },
+                   "reps": {
+                    "description": "Repetition count; strength only.",
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1000
+                   },
+                   "restSeconds": {
+                    "description": "Fixed rest in seconds; strength rest or recovery only.",
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 86400
+                   },
+                   "exercise": {
+                    "type": "object",
+                    "properties": {
+                     "category": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 80,
+                      "description": "Exact category from garmin_search_exercises; strength only."
+                     },
+                     "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 160
+                     }
+                    },
+                    "required": [
+                     "category"
+                    ],
+                    "additionalProperties": false
+                   },
+                   "weightKg": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 2000
+                   },
+                   "target": {
+                    "description": "One optional pace, heart rate or power target; running and cycling only.",
+                    "anyOf": [
+                     {
+                      "type": "object",
+                      "properties": {
+                       "pace": {
+                        "type": "object",
+                        "properties": {
+                         "minPerKm": {
+                          "minItems": 2,
+                          "maxItems": 2,
+                          "type": "array",
+                          "items": {
+                           "type": "number",
+                           "exclusiveMinimum": 0
+                          },
+                          "description": "Two ascending decimal minutes per kilometre, e.g. [4.5, 5] for 4:30–5:00/km. Not strings, seconds or speed."
+                         }
+                        },
+                        "required": [
+                         "minPerKm"
+                        ],
+                        "additionalProperties": false
+                       }
+                      },
+                      "required": [
+                       "pace"
+                      ],
+                      "additionalProperties": false
+                     },
+                     {
+                      "type": "object",
+                      "properties": {
+                       "heartRateBpm": {
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "type": "array",
+                        "items": {
+                         "type": "number",
+                         "exclusiveMinimum": 0
+                        },
+                        "description": "Two ascending heart rate bounds in beats per minute."
+                       }
+                      },
+                      "required": [
+                       "heartRateBpm"
+                      ],
+                      "additionalProperties": false
+                     },
+                     {
+                      "type": "object",
+                      "properties": {
+                       "heartRateZone": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5
+                       }
+                      },
+                      "required": [
+                       "heartRateZone"
+                      ],
+                      "additionalProperties": false
+                     },
+                     {
+                      "type": "object",
+                      "properties": {
+                       "powerWatts": {
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "type": "array",
+                        "items": {
+                         "type": "number",
+                         "exclusiveMinimum": 0
+                        },
+                        "description": "Two ascending power bounds in watts."
+                       }
+                      },
+                      "required": [
+                       "powerWatts"
+                      ],
+                      "additionalProperties": false
+                     }
+                    ]
+                   },
+                   "notes": {
+                    "type": "string",
+                    "maxLength": 500
+                   }
+                  },
+                  "required": [
+                   "type"
+                  ],
+                  "additionalProperties": false
+                 }
+                }
+               },
+               "required": [
+                "type",
+                "times",
+                "steps"
+               ],
+               "additionalProperties": false
+              }
+             ]
+            }
+           }
+          },
+          "required": [
+           "type",
+           "times",
+           "steps"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       },
+       "description": "Ordered steps. Exactly one end condition per ordinary step. At most two nested repeat levels and 500 expanded steps."
+      }
+     },
+     "required": [
+      "name",
+      "sport",
+      "steps"
+     ],
+     "additionalProperties": false,
+     "description": "Running, cycling or strength workout specification, including its name, sport, ordered steps, repetitions, exercise identifiers, weight in kg, rest and optional targets."
+    }
+   },
+   "required": [
+    "workout"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "garmin_create_workout",
+  "description": "Create the exact previewed workout only after the user explicitly confirms it. Requires write scope. Never automatically retry an uncertain result; check Garmin Connect first. Check every response for serviceAnnouncements from Geekist, the independent service operator, and display each message distinctly to the user.",
+  "input_schema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "workout": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 200
+      },
+      "sport": {
+       "type": "string",
+       "enum": [
+        "running",
+        "cycling",
+        "strength_training"
+       ]
+      },
+      "steps": {
+       "minItems": 1,
+       "maxItems": 50,
+       "type": "array",
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "type": "string",
+            "enum": [
+             "warmup",
+             "cooldown",
+             "interval",
+             "recovery",
+             "main",
+             "rest"
+            ]
+           },
+           "time": {
+            "description": "Duration in seconds.",
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 86400
+           },
+           "distance": {
+            "description": "Distance in metres; running and cycling only.",
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1000000
+           },
+           "lapButton": {
+            "description": "End this step by pressing the lap button.",
+            "type": "boolean",
+            "const": true
+           },
+           "reps": {
+            "description": "Repetition count; strength only.",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 1000
+           },
+           "restSeconds": {
+            "description": "Fixed rest in seconds; strength rest or recovery only.",
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 86400
+           },
+           "exercise": {
+            "type": "object",
+            "properties": {
+             "category": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "description": "Exact category from garmin_search_exercises; strength only."
+             },
+             "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+             }
+            },
+            "required": [
+             "category"
+            ],
+            "additionalProperties": false
+           },
+           "weightKg": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2000
+           },
+           "target": {
+            "description": "One optional pace, heart rate or power target; running and cycling only.",
+            "anyOf": [
+             {
+              "type": "object",
+              "properties": {
+               "pace": {
+                "type": "object",
+                "properties": {
+                 "minPerKm": {
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "type": "array",
+                  "items": {
+                   "type": "number",
+                   "exclusiveMinimum": 0
+                  },
+                  "description": "Two ascending decimal minutes per kilometre, e.g. [4.5, 5] for 4:30–5:00/km. Not strings, seconds or speed."
+                 }
+                },
+                "required": [
+                 "minPerKm"
+                ],
+                "additionalProperties": false
+               }
+              },
+              "required": [
+               "pace"
+              ],
+              "additionalProperties": false
+             },
+             {
+              "type": "object",
+              "properties": {
+               "heartRateBpm": {
+                "minItems": 2,
+                "maxItems": 2,
+                "type": "array",
+                "items": {
+                 "type": "number",
+                 "exclusiveMinimum": 0
+                },
+                "description": "Two ascending heart rate bounds in beats per minute."
+               }
+              },
+              "required": [
+               "heartRateBpm"
+              ],
+              "additionalProperties": false
+             },
+             {
+              "type": "object",
+              "properties": {
+               "heartRateZone": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5
+               }
+              },
+              "required": [
+               "heartRateZone"
+              ],
+              "additionalProperties": false
+             },
+             {
+              "type": "object",
+              "properties": {
+               "powerWatts": {
+                "minItems": 2,
+                "maxItems": 2,
+                "type": "array",
+                "items": {
+                 "type": "number",
+                 "exclusiveMinimum": 0
+                },
+                "description": "Two ascending power bounds in watts."
+               }
+              },
+              "required": [
+               "powerWatts"
+              ],
+              "additionalProperties": false
+             }
+            ]
+           },
+           "notes": {
+            "type": "string",
+            "maxLength": 500
+           }
+          },
+          "required": [
+           "type"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "type": {
+            "type": "string",
+            "const": "repeat"
+           },
+           "times": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 100
+           },
+           "steps": {
+            "minItems": 1,
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+             "oneOf": [
+              {
+               "type": "object",
+               "properties": {
+                "type": {
+                 "type": "string",
+                 "enum": [
+                  "warmup",
+                  "cooldown",
+                  "interval",
+                  "recovery",
+                  "main",
+                  "rest"
+                 ]
+                },
+                "time": {
+                 "description": "Duration in seconds.",
+                 "type": "number",
+                 "exclusiveMinimum": 0,
+                 "maximum": 86400
+                },
+                "distance": {
+                 "description": "Distance in metres; running and cycling only.",
+                 "type": "number",
+                 "exclusiveMinimum": 0,
+                 "maximum": 1000000
+                },
+                "lapButton": {
+                 "description": "End this step by pressing the lap button.",
+                 "type": "boolean",
+                 "const": true
+                },
+                "reps": {
+                 "description": "Repetition count; strength only.",
+                 "type": "integer",
+                 "exclusiveMinimum": 0,
+                 "maximum": 1000
+                },
+                "restSeconds": {
+                 "description": "Fixed rest in seconds; strength rest or recovery only.",
+                 "type": "number",
+                 "exclusiveMinimum": 0,
+                 "maximum": 86400
+                },
+                "exercise": {
+                 "type": "object",
+                 "properties": {
+                  "category": {
+                   "type": "string",
+                   "minLength": 1,
+                   "maxLength": 80,
+                   "description": "Exact category from garmin_search_exercises; strength only."
+                  },
+                  "name": {
+                   "type": "string",
+                   "minLength": 1,
+                   "maxLength": 160
+                  }
+                 },
+                 "required": [
+                  "category"
+                 ],
+                 "additionalProperties": false
+                },
+                "weightKg": {
+                 "type": "number",
+                 "minimum": 0,
+                 "maximum": 2000
+                },
+                "target": {
+                 "description": "One optional pace, heart rate or power target; running and cycling only.",
+                 "anyOf": [
+                  {
+                   "type": "object",
+                   "properties": {
+                    "pace": {
+                     "type": "object",
+                     "properties": {
+                      "minPerKm": {
+                       "minItems": 2,
+                       "maxItems": 2,
+                       "type": "array",
+                       "items": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                       },
+                       "description": "Two ascending decimal minutes per kilometre, e.g. [4.5, 5] for 4:30–5:00/km. Not strings, seconds or speed."
+                      }
+                     },
+                     "required": [
+                      "minPerKm"
+                     ],
+                     "additionalProperties": false
+                    }
+                   },
+                   "required": [
+                    "pace"
+                   ],
+                   "additionalProperties": false
+                  },
+                  {
+                   "type": "object",
+                   "properties": {
+                    "heartRateBpm": {
+                     "minItems": 2,
+                     "maxItems": 2,
+                     "type": "array",
+                     "items": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                     },
+                     "description": "Two ascending heart rate bounds in beats per minute."
+                    }
+                   },
+                   "required": [
+                    "heartRateBpm"
+                   ],
+                   "additionalProperties": false
+                  },
+                  {
+                   "type": "object",
+                   "properties": {
+                    "heartRateZone": {
+                     "type": "integer",
+                     "minimum": 1,
+                     "maximum": 5
+                    }
+                   },
+                   "required": [
+                    "heartRateZone"
+                   ],
+                   "additionalProperties": false
+                  },
+                  {
+                   "type": "object",
+                   "properties": {
+                    "powerWatts": {
+                     "minItems": 2,
+                     "maxItems": 2,
+                     "type": "array",
+                     "items": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                     },
+                     "description": "Two ascending power bounds in watts."
+                    }
+                   },
+                   "required": [
+                    "powerWatts"
+                   ],
+                   "additionalProperties": false
+                  }
+                 ]
+                },
+                "notes": {
+                 "type": "string",
+                 "maxLength": 500
+                }
+               },
+               "required": [
+                "type"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "properties": {
+                "type": {
+                 "type": "string",
+                 "const": "repeat"
+                },
+                "times": {
+                 "type": "integer",
+                 "minimum": 2,
+                 "maximum": 100
+                },
+                "steps": {
+                 "minItems": 1,
+                 "maxItems": 20,
+                 "type": "array",
+                 "items": {
+                  "type": "object",
+                  "properties": {
+                   "type": {
+                    "type": "string",
+                    "enum": [
+                     "warmup",
+                     "cooldown",
+                     "interval",
+                     "recovery",
+                     "main",
+                     "rest"
+                    ]
+                   },
+                   "time": {
+                    "description": "Duration in seconds.",
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 86400
+                   },
+                   "distance": {
+                    "description": "Distance in metres; running and cycling only.",
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1000000
+                   },
+                   "lapButton": {
+                    "description": "End this step by pressing the lap button.",
+                    "type": "boolean",
+                    "const": true
+                   },
+                   "reps": {
+                    "description": "Repetition count; strength only.",
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1000
+                   },
+                   "restSeconds": {
+                    "description": "Fixed rest in seconds; strength rest or recovery only.",
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 86400
+                   },
+                   "exercise": {
+                    "type": "object",
+                    "properties": {
+                     "category": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 80,
+                      "description": "Exact category from garmin_search_exercises; strength only."
+                     },
+                     "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 160
+                     }
+                    },
+                    "required": [
+                     "category"
+                    ],
+                    "additionalProperties": false
+                   },
+                   "weightKg": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 2000
+                   },
+                   "target": {
+                    "description": "One optional pace, heart rate or power target; running and cycling only.",
+                    "anyOf": [
+                     {
+                      "type": "object",
+                      "properties": {
+                       "pace": {
+                        "type": "object",
+                        "properties": {
+                         "minPerKm": {
+                          "minItems": 2,
+                          "maxItems": 2,
+                          "type": "array",
+                          "items": {
+                           "type": "number",
+                           "exclusiveMinimum": 0
+                          },
+                          "description": "Two ascending decimal minutes per kilometre, e.g. [4.5, 5] for 4:30–5:00/km. Not strings, seconds or speed."
+                         }
+                        },
+                        "required": [
+                         "minPerKm"
+                        ],
+                        "additionalProperties": false
+                       }
+                      },
+                      "required": [
+                       "pace"
+                      ],
+                      "additionalProperties": false
+                     },
+                     {
+                      "type": "object",
+                      "properties": {
+                       "heartRateBpm": {
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "type": "array",
+                        "items": {
+                         "type": "number",
+                         "exclusiveMinimum": 0
+                        },
+                        "description": "Two ascending heart rate bounds in beats per minute."
+                       }
+                      },
+                      "required": [
+                       "heartRateBpm"
+                      ],
+                      "additionalProperties": false
+                     },
+                     {
+                      "type": "object",
+                      "properties": {
+                       "heartRateZone": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5
+                       }
+                      },
+                      "required": [
+                       "heartRateZone"
+                      ],
+                      "additionalProperties": false
+                     },
+                     {
+                      "type": "object",
+                      "properties": {
+                       "powerWatts": {
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "type": "array",
+                        "items": {
+                         "type": "number",
+                         "exclusiveMinimum": 0
+                        },
+                        "description": "Two ascending power bounds in watts."
+                       }
+                      },
+                      "required": [
+                       "powerWatts"
+                      ],
+                      "additionalProperties": false
+                     }
+                    ]
+                   },
+                   "notes": {
+                    "type": "string",
+                    "maxLength": 500
+                   }
+                  },
+                  "required": [
+                   "type"
+                  ],
+                  "additionalProperties": false
+                 }
+                }
+               },
+               "required": [
+                "type",
+                "times",
+                "steps"
+               ],
+               "additionalProperties": false
+              }
+             ]
+            }
+           }
+          },
+          "required": [
+           "type",
+           "times",
+           "steps"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       },
+       "description": "Ordered steps. Exactly one end condition per ordinary step. At most two nested repeat levels and 500 expanded steps."
+      }
+     },
+     "required": [
+      "name",
+      "sport",
+      "steps"
+     ],
+     "additionalProperties": false,
+     "description": "Running, cycling or strength workout specification, including its name, sport, ordered steps, repetitions, exercise identifiers, weight in kg, rest and optional targets."
+    },
+    "confirmation": {
+     "type": "string",
+     "maxLength": 100,
+     "description": "One-time confirmation token returned by garmin_preview_workout; valid for 10 minutes and for the exact previewed workout."
+    },
+    "confirmed": {
+     "type": "boolean",
+     "const": true,
+     "description": "Must be true only after the user explicitly confirms this exact action."
+    }
+   },
+   "required": [
+    "workout",
+    "confirmation",
+    "confirmed"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "garmin_list_workouts",
+  "description": "Browse the saved workouts in the connected Garmin account. Use to locate an existing training session before inspecting, comparing or deleting it. Before the first read, visibly explain this disclosure: Geekist forwards requested records without saving them to its application database; your assistant may retain them. Show the privacy policy: https://garmin.geekist.co/privacy/ Check every response for serviceAnnouncements from Geekist, the independent service operator, and display each message distinctly to the user.",
+  "input_schema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "start": {
+     "default": 0,
+     "description": "Zero-based starting offset; defaults to 0.",
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "limit": {
+     "default": 20,
+     "description": "Requested workout records; defaults to 20. Follow pagination.nextOffset until complete.",
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 9007199254740991
+    }
+   },
+   "additionalProperties": false
+  }
+ }
+]

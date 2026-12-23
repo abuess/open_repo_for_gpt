@@ -24,7 +24,7 @@ CREATE_TOOL = "garmin_create_workout"
 LIST_WORKOUTS_TOOL = "garmin_list_workouts"
 
 SPEC_KEYS = ("workout", "spec", "specification", "workoutSpec", "workout_spec", "normalizedWorkout")
-TOKEN_KEYS = ("confirmationToken", "confirmation_token", "token", "previewToken", "preview_token")
+TOKEN_KEYS = ("confirmation", "confirmationToken", "confirmation_token", "token", "previewToken", "preview_token")
 EXPIRES_KEYS = ("expiresAt", "expires_at", "tokenExpiresAt", "confirmationExpiresAt")
 SUMMARY_KEYS = ("summary", "summaryText", "summary_text", "preview", "description", "humanReadable")
 ID_KEYS = ("workoutId", "workout_id", "id")
@@ -56,7 +56,7 @@ class Preview:
     notices: list[Notice] = field(default_factory=list)
     privacy_notice: str | None = None
     spec_param: str = "workout"
-    token_param: str = "confirmationToken"
+    token_param: str = "confirmation"
 
 
 @dataclass
@@ -75,7 +75,7 @@ def _pick(d: Any, keys: tuple[str, ...]) -> Any:
     for k in keys:
         if d.get(k) not in (None, ""):
             return d[k]
-    for wrap in ("result", "data", "preview"):
+    for wrap in ("result", "data", "preview", "workout", "created"):
         inner = d.get(wrap)
         if isinstance(inner, dict):
             v = _pick(inner, keys)
@@ -102,12 +102,12 @@ def _spec_param(tool: ToolInfo | None) -> str | None:
 
 def _token_param(tool: ToolInfo | None) -> str:
     if tool is None:
-        return "confirmationToken"
+        return "confirmation"
     props = (tool.input_schema or {}).get("properties") or {}
     for k in TOKEN_KEYS:
         if k in props:
             return k
-    return next((k for k in props if "token" in k.lower()), "confirmationToken")
+    return next((k for k in props if "token" in k.lower()), "confirmation")
 
 
 def _granted(res: ToolResult) -> bool:

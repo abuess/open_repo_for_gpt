@@ -23,6 +23,7 @@ from app.coach import texts as T
 from app.coach.decide import DayInputs, Decision, decide
 from app.dialog import parse as P
 from app.domain import clock
+from app.garmin.workout import describe_spec, takes_weight, workout_spec
 from app.nutrition import calc as N
 from app.storage import repo
 from app.storage.models import (
@@ -80,6 +81,8 @@ CAPABILITIES = [
     "чтение данных Garmin (сон, шаги, HRV, пульс покоя), если подключено",
     "недельный разбор, напоминания, пауза, экспорт и удаление данных",
 ]
+GARMIN_WRITE_CAPABILITY = ["занести составленную тренировку в Garmin: кнопка «Занести в Garmin» или фраза "
+                           "«занеси тренировку в гармин», с подтверждением"]
 NO_MEMORY_RE = re.compile(r"не\s+(записыва|запомина|сохраня|запиш|запомн|сохран)", re.IGNORECASE)
 
 
@@ -296,15 +299,21 @@ class Coach:
         tail = f", {mins} минут" if mins else ""
         return f"План: {title} в {tt}{tail}. Когда соберёшься, напиши «иду в зал» — дам подходы."
 
-    def plan_buttons(self, plan: DailyPlan) -> list[list[tuple[str, str]]]:
+    def plan_buttons(self, c: Ctx, plan: DailyPlan) -> list[list[tuple[str, str]]]:
         if plan.mode == "walk":
             return [[_btn("Беру прогулку", f"plan:accept:{plan.id}"), _btn("Сегодня отдыхаю", "plan:set:rest")],
                     [_btn("Изменить план", "plan:change")]]
         if plan.mode == "rest":
             return [[_btn("Принято", f"plan:accept:{plan.id}"), _btn("Изменить план", "plan:change")]]
         if plan.mode.startswith("gym"):
-            return [[_btn("Иду в зал", "gym:go"), _btn("Изменить план", "plan:change")]]
+            return [[_btn("Иду в зал", "gym:go"), _btn("Изменить план", "plan:change")]] + self._garmin_rows(c)
         return []
+
+    def garmin_can_write(self, c: Ctx) -> bool:
+        return bool(c.prefs.get("garmin_write_enabled") and self.garmin_writer is not None)
+
+    def _garmin_rows(self, c: Ctx) -> list[list[tuple[str, str]]]:
+        return [[_btn("Занести в Garmin", "gplan")]] if self.garmin_can_write(c) else []
 
     def nutrition_line(self, c: Ctx) -> str:
         kcal = c.profile.get("kcal_target")
@@ -563,6 +572,8 @@ class Coach:
         for it in intents:
             if it == "greeting" and (handled or replan or go or done or len(intents) > 1):
                 continue
+            if it == "garmin_save" and go:
+                continue  # план ещё составляется ниже — под ним будет кнопка «Занести в Garmin»
             r = await self._simple_intent(c, it, text)
             if r is not None:
                 if isinstance(r, Reply):
@@ -592,7 +603,7 @@ class Coach:
             elif go:
                 plan_line = ("Сегодня зал не советую: " + ", ".join(dec.reasons) + ". " + self.plan_text(c, plan)) \
                     if dec.reasons else self.plan_text(c, plan)
-                buttons = self.plan_buttons(plan) + buttons
+                buttons = self.plan_buttons(c, plan) + buttons
             else:
                 cur = await F.current_checkin(s, c.today)
                 state = []
@@ -610,7 +621,7 @@ class Coach:
                 plan_line += self.plan_text(c, plan)
                 if replan_reason == "оценки":
                     plan_line += " " + self.nutrition_line(c) + " " + self.sleep_line(c)
-                buttons = self.plan_buttons(plan) + buttons
+                buttons = self.plan_buttons(c, plan) + buttons
         if done:
             r = await self._finish_session(c, text)
             after.append(r.text)
@@ -667,6 +678,8 @@ class Coach:
                 return await self.sync_now(c)  # утреннее «синхронизировал» — про сон, а не про вечернюю зарядку
             await repo.set_pref(c.s, "charged_on", c.today.isoformat())
             return "Отлично, зарядку и синхронизацию отметил."
+        if intent == "garmin_save":
+            return await self.garmin_plan(c)
         if intent == "help":
             return T.HELP
         if intent == "gym_swap":
@@ -851,8 +864,7 @@ class Coach:
         else:
             text += " Вес подбирай по усилию."
         buttons = [[_btn("Начал", "gym:start"), _btn("Заменить упражнение", "gym:swap"), _btn("Закончить", "gym:finish")]]
-        if c.prefs.get("garmin_write_enabled") and self.garmin_writer is not None:
-            buttons.append([_btn("Сохранить в Garmin", f"gprev:{sess.id}")])
+        buttons += self._garmin_rows(c)
         return Reply(text, buttons, link=("session", sess.id, c.today))
 
     def _render_planned(self, sp: dict[str, Any]) -> str:
@@ -1032,7 +1044,7 @@ class Coach:
                 history = [(t.role, t.text) for t in await repo.recent_turns(c.s, 6)]
                 answer = await provider.phrase(
                     instructions=str(c.profile.get("coach_instructions") or ""),
-                    facts={"question": text, "capabilities": CAPABILITIES, "profile": {k: c.profile.get(k) for k in (
+                    facts={"question": text, "capabilities": CAPABILITIES + (GARMIN_WRITE_CAPABILITY if self.garmin_can_write(c) else []), "profile": {k: c.profile.get(k) for k in (
                         "kcal_target", "protein_g_target", "goal", "training_days", "training_time", "restrictions")}},
                     draft=("Ответь коротко на вопрос пользователя как тренер, опираясь только на факты. "
                            "Если для ответа не хватает данных, скажи, чего не хватает."),
@@ -1086,9 +1098,10 @@ class Coach:
             sess = await F.active_session(c.s, c.today)
             if sess and sess.planned:
                 r = Reply(self._render_planned(sess.planned),
-                          [[_btn("Начал", "gym:start"), _btn("Заменить упражнение", "gym:swap"), _btn("Закончить", "gym:finish")]])
+                          [[_btn("Начал", "gym:start"), _btn("Заменить упражнение", "gym:swap"), _btn("Закончить", "gym:finish")]]
+                          + self._garmin_rows(c))
             elif plan:
-                r = Reply(self.plan_text(c, plan), self.plan_buttons(plan))
+                r = Reply(self.plan_text(c, plan), self.plan_buttons(c, plan))
             else:
                 r = Reply("Плана на сегодня ещё нет. Дай утренние оценки или напиши «иду в зал, есть 40 минут».")
         elif item == "Питание":
@@ -1127,7 +1140,7 @@ class Coach:
                 continue  # это и есть план дня — не повторяем
             lines.append(f"Задача: {cm.text}.")
         lines.append(self.sleep_line(c))
-        buttons = self.plan_buttons(plan) if plan else []
+        buttons = self.plan_buttons(c, plan) if plan else []
         if not cur.complete:
             row = [_btn("Оценить по очереди", "survey:step")]
             if fresh.connected:
@@ -1491,6 +1504,8 @@ class Coach:
             if parts[1] == "ok":
                 return Reply("Отлично. Утром напишу первым, когда включим рассылку. Меню — внизу.")
             return await self.settings_view(c)
+        if head == "gplan":
+            return await self.garmin_plan(c)
         if head == "gprev":
             return await self.garmin_preview(c, int(parts[1]))
         if head == "gsave":
@@ -1546,7 +1561,7 @@ class Coach:
         if action == "accept":
             if len(parts) > 2 and (plan is None or plan.id != int(parts[2])):
                 return Reply("План с тех пор изменился — вот текущий.\n" + (self.plan_text(c, plan) if plan else ""),
-                             self.plan_buttons(plan) if plan else [])
+                             self.plan_buttons(c, plan) if plan else [])
             for cm in await F.open_commitments(c.s, c.today):
                 if cm.kind in ("walk", "gym"):
                     cm.status = "agreed"
@@ -1564,7 +1579,7 @@ class Coach:
             minutes = (plan.payload.get("minutes_available") if plan else None) or (30 if mode == "gym_short" else None)
             dec = Decision(mode, ["по твоему решению"], minutes=minutes or (15 if mode == "walk" else 60), intensity=intensity)
             new = await self.save_plan(c, dec, "изменено пользователем")
-            return await self.finalize(c, Reply(self.plan_text(c, new), self.plan_buttons(new)))
+            return await self.finalize(c, Reply(self.plan_text(c, new), self.plan_buttons(c, new)))
         return Reply("Кнопка устарела.")
 
     async def _cb_gym(self, c: Ctx, parts: list[str]) -> Reply:
@@ -1600,7 +1615,7 @@ class Coach:
         exs[exs.index(key)] = alt.key
         planned["exercises"] = exs
         sess.planned = planned
-        return Reply(f"Вместо «{TR.CATALOG[key].name}» — {alt.name}. Подходы и отдых те же.")
+        return Reply(f"Вместо «{TR.CATALOG[key].name}» — {alt.name}. Подходы и отдых те же.", self._garmin_rows(c))
 
     async def _cb_survey(self, c: Ctx, parts: list[str]) -> Reply:
         if parts[1] == "later":
@@ -1634,7 +1649,7 @@ class Coach:
         if cur.scores.get("work_stress", 0) >= 7:
             state.append(f"стресс {cur.scores['work_stress']}/10")
         text = "Сегодня " + ", ".join(state) + ". " + self.plan_text(c, plan) + " " + self.nutrition_line(c) + " " + self.sleep_line(c)
-        return await self.finalize(c, Reply(text, self.plan_buttons(plan), use_model=True))
+        return await self.finalize(c, Reply(text, self.plan_buttons(c, plan), use_model=True))
 
     async def _cb_followup(self, c: Ctx, verdict: str, cid: int) -> Reply:
         cm = await c.s.get(Commitment, cid)
@@ -1688,13 +1703,52 @@ class Coach:
 
     # ------------------------------------------------------------------ сохранение в Garmin (этап 3)
 
+    async def garmin_plan(self, c: Ctx) -> Reply:
+        """Занести сегодняшнюю тренировку: берём начатый план зала, а если его ещё нет — собираем из плана дня."""
+        if not self.garmin_can_write(c):
+            return Reply("Сохранение в Garmin выключено.")
+        sess = await F.active_session(c.s, c.today)
+        plan = await F.current_plan(c.s, c.today)
+        gym_plan = plan is not None and plan.mode.startswith("gym")
+        outdated = sess is not None and sess.status == "planned" and gym_plan and sess.plan_id != plan.id
+        if sess is None or outdated or not (sess.planned or {}).get("exercises"):
+            if plan is None or not plan.mode.startswith("gym"):
+                return Reply("На сегодня зал не запланирован. Напиши «иду в зал, есть 45 минут» — составлю тренировку.")
+            await self._start_session_plan(c, plan)
+            sess = await F.active_session(c.s, c.today)
+            if sess is None:
+                return Reply("Не получилось собрать тренировку. Напиши «иду в зал».")
+        return await self.garmin_preview(c, sess.id)
+
+    async def _working_weights(self, c: Ctx, planned: dict[str, Any]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key in planned.get("exercises", []):
+            if takes_weight(key):
+                w = await F.last_working_weight(c.s, TR.CATALOG[key].name)
+                if w is not None:
+                    out[key] = str(w)
+        return out
+
     async def garmin_preview(self, c: Ctx, session_id: int) -> Reply:
         if not c.prefs.get("garmin_write_enabled") or self.garmin_writer is None:
             return Reply("Сохранение в Garmin выключено.")
         sess = await c.s.get(TrainingSession, session_id)
         if sess is None or sess.local_date != c.today or sess.status not in ("planned", "active"):
             return Reply("Этот план уже неактуален.")
-        spec = workout_spec(sess.planned)
+        weights = await self._working_weights(c, sess.planned)
+        spec = workout_spec(sess.planned, sess.local_date, weights)
+        earlier = list((await c.s.execute(
+            select(Confirmation).where(Confirmation.kind == "garmin_workout",
+                                       Confirmation.status.in_(("used", "unknown", "sending")),
+                                       Confirmation.created_at >= clock.at(c.today, time(0, 0)))
+        )).scalars())
+        if any(x.status == "used" and x.payload.get("spec_source") == spec for x in earlier):
+            return Reply("Эта тренировка уже сохранена в Garmin Connect. " + T.GARMIN_TO_WATCH)
+        note = ""
+        if any(x.status == "used" for x in earlier):
+            note = "\n\nСегодня уже сохранял другой вариант. Если он не нужен, удали его в Garmin Connect."
+        if any(x.status != "used" for x in earlier):
+            note += "\n\nПрошлая попытка закончилась неясно: сначала проверь, нет ли тренировки в Garmin Connect."
         # Старые предпросмотры этой сессии больше не действуют.
         await c.s.execute(
             update(Confirmation)
@@ -1705,10 +1759,13 @@ class Coach:
         try:
             prev = await self.garmin_writer.preview(spec)
         except Exception as e:  # noqa: BLE001
-            log.warning("garmin preview failed: %s", type(e).__name__)
+            log.warning("garmin preview failed: %s: %s", type(e).__name__, str(e)[:200])
+            if type(e).__name__ == "GarminWriteAccessRequired":
+                return Reply("Нет права записи в Garmin: нужно заново войти в Geekist с этим правом. "
+                             "План в чате остаётся в силе.")
             return Reply("Garmin не дал сделать предпросмотр. План в чате остаётся в силе.")
         payload = {"spec": prev.spec, "token": prev.token, "session_id": session_id, "spec_source": spec,
-                   "planned": sess.planned,
+                   "planned": sess.planned, "weights": weights,
                    "spec_param": getattr(prev, "spec_param", None), "token_param": getattr(prev, "token_param", None),
                    "expires_at": prev.expires_at.isoformat() if getattr(prev, "expires_at", None) else None}
         h = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
@@ -1717,7 +1774,7 @@ class Coach:
                             expires_at=min(prev.expires_at, limit) if getattr(prev, "expires_at", None) else limit)
         c.s.add(conf)
         await c.s.flush()
-        return Reply("Предпросмотр для Garmin (ещё не сохранено):\n" + prev.summary_text,
+        return Reply("Предпросмотр для Garmin (ещё не сохранено):\n" + describe_spec(prev.spec) + note,
                      [[_btn("Сохранить в Garmin", f"gsave:{conf.id}"), _btn("Не надо", f"gcancel:{conf.id}")]])
 
     async def garmin_cancel(self, c: Ctx, conf_id: str) -> Reply:
@@ -1759,7 +1816,8 @@ class Coach:
         if (h != conf.payload_hash or sess is None or sess.status not in ("planned", "active")
                 or sess.local_date != clock.local_date(now)
                 or sess.planned != conf.payload.get("planned")
-                or workout_spec(sess.planned) != conf.payload.get("spec_source")):
+                or workout_spec(sess.planned, sess.local_date, conf.payload.get("weights"))
+                != conf.payload.get("spec_source")):
             conf.status = "failed"
             return Reply("План изменился после предпросмотра — сделай новый.")
         # «Подтверждение израсходовано» фиксируем ДО внешнего вызова: если процесс упадёт посреди
@@ -1776,27 +1834,9 @@ class Coach:
         status = conf.result.get("status")
         if status == "saved":
             conf.status = "used"
-            return Reply("Сохранил тренировку в Garmin как шаблон. В календарь не назначал.")
+            return Reply("Сохранил тренировку в Garmin Connect. " + T.GARMIN_TO_WATCH)
         if status in ("failed", "not_confirmed"):
             conf.status = "failed"
             return Reply("Garmin не принял тренировку. План в чате остаётся в силе; повторно не отправляю.")
         conf.status = "unknown"
         return Reply("Garmin не подтвердил сохранение. Проверь в Garmin Connect, повторно не отправляю.")
-
-
-def workout_spec(planned: dict[str, Any]) -> dict[str, Any]:
-    """Спецификация силовой тренировки для предпросмотра Garmin из плана сессии."""
-    steps = [{"type": "warmup", "description": planned.get("warmup", ""), "duration_s": 300}]
-    for key in planned.get("exercises", []):
-        ex = TR.CATALOG.get(key)
-        if ex is None:
-            continue
-        reps = str(planned.get("reps", "8–10")).replace("–", "-").split("-")[-1]
-        steps.append({
-            "type": "repeat", "repeat": int(planned.get("sets", 2)),
-            "steps": [
-                {"type": "exercise", "name": ex.name, "reps": int(reps)},
-                {"type": "rest", "duration_s": int(planned.get("rest_s", 90))},
-            ],
-        })
-    return {"sport": "strength_training", "name": "Full Body (тренер)", "steps": steps}
