@@ -376,6 +376,28 @@ async def test_plan_goes_to_garmin_in_two_taps(sims):
     assert "другой вариант" in text and len(writer.created) == 1
 
 
+async def test_workout_request_makes_real_plan(sims):
+    """Живой случай 23.12: просьба ушла модели, та придумала тренировку, а заносить оказалось нечего."""
+    writer = FakeWriter()
+
+    def inventor(prefs: Any) -> Any:
+        class P:
+            async def phrase(self, **k: Any) -> str:
+                return "Тренировка «Тест»: жим гантелей сидя, тяга блока, сгибание рук."
+
+        return P()
+
+    sim = await sims(at(WED, "03:37"), Coach(garmin_writer=writer, provider_factory=inventor),
+                     garmin_write_enabled=True, model_enabled=True)
+    # модель всё же расписала упражнения — бот честно говорит, что это не план
+    outs = await sim.say("Что думаешь про плечи и спину")
+    assert "в план он не записан" in texts(outs) and "Составить тренировку" in labels(outs)
+    outs = await sim.say("Еще раз - тренировка для теста записи")
+    assert "Занести в Garmin" in labels(outs) and "Тест" not in texts(outs)
+    assert "Full Body 23.12" in texts(await sim.say("занеси тренировку в гармин"))
+    assert "Сохранил" in texts(await sim.press("Сохранить в Garmin")) and len(writer.created) == 1
+
+
 async def test_garmin_uses_confirmed_working_weight(sims):
     writer = FakeWriter()
     sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
@@ -391,7 +413,10 @@ async def test_garmin_uses_confirmed_working_weight(sims):
 
 async def test_garmin_text_without_gym_or_permission(sims):
     sim = await sims(at(WED, "09:30"), Coach(garmin_writer=FakeWriter()), garmin_write_enabled=True)
-    assert "не запланирован" in texts(await sim.say("занеси тренировку в гармин"))
+    outs = await sim.say("занеси тренировку в гармин")
+    assert "нечего" in texts(outs) and "Составить тренировку" in labels(outs)
+    outs = await sim.press("Составить тренировку")  # из тупика — сразу к плану с кнопкой записи
+    assert "Занести в Garmin" in labels(outs)
     async with session_scope() as s:
         await repo.set_pref(s, "garmin_write_enabled", False)
     assert "выключено" in texts(await sim.say("занеси тренировку в гармин"))

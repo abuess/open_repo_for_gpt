@@ -81,8 +81,9 @@ CAPABILITIES = [
     "чтение данных Garmin (сон, шаги, HRV, пульс покоя), если подключено",
     "недельный разбор, напоминания, пауза, экспорт и удаление данных",
 ]
-GARMIN_WRITE_CAPABILITY = ["занести составленную тренировку в Garmin: кнопка «Занести в Garmin» или фраза "
-                           "«занеси тренировку в гармин», с подтверждением"]
+GARMIN_WRITE_CAPABILITY = ["занести в Garmin тренировку из facts.today_session: фраза «занеси тренировку в гармин», "
+                           "с предпросмотром и подтверждением"]
+EXERCISE_WORDS = re.compile(r"жим|тяг[аиу]|присед|выпад|планк|сгибани|отжимани|подтягивани|разведени|ягодичн", re.IGNORECASE)
 NO_MEMORY_RE = re.compile(r"не\s+(записыва|запомина|сохраня|запиш|запомн|сохран)", re.IGNORECASE)
 
 
@@ -565,6 +566,12 @@ class Coach:
             await self.set_day_flags(c, skip=True)
             replan, replan_reason, handled = True, replan_reason or "зал отменён", True
         go = "gym_go" in intents
+        if "workout_make" in intents:
+            if rel > 0:
+                after.append("Тренировку собираю в тот же день, по утренним оценкам. Напиши тогда «составь тренировку».")
+                handled = True
+            else:
+                go = True  # «составь тренировку» — настоящий план с подходами, а не текст от модели
         done = "gym_done" in intents
         if go and "gym_skip" not in intents and (await self.day_flags(c)).get("skip"):
             # «Передумал, иду в зал» снимает утреннюю отмену
@@ -1039,22 +1046,33 @@ class Coach:
         Черновик здесь — задание модели, поэтому в историю он не попадает (только ответ)."""
         if c.prefs.get("model_enabled") and self.provider_factory is not None:
             answer: str | None = None
+            sess = await F.active_session(c.s, c.today)
             try:
                 provider = self.provider_factory(c.prefs)
                 history = [(t.role, t.text) for t in await repo.recent_turns(c.s, 6)]
+                plan = await F.current_plan(c.s, c.today)
                 answer = await provider.phrase(
                     instructions=str(c.profile.get("coach_instructions") or ""),
-                    facts={"question": text, "capabilities": CAPABILITIES + (GARMIN_WRITE_CAPABILITY if self.garmin_can_write(c) else []), "profile": {k: c.profile.get(k) for k in (
+                    facts={"question": text, "today_plan": self.plan_text(c, plan) if plan else None,
+                           "today_session": self._render_planned(sess.planned) if sess and sess.planned else None,
+                           "capabilities": CAPABILITIES + (GARMIN_WRITE_CAPABILITY if self.garmin_can_write(c) else []), "profile": {k: c.profile.get(k) for k in (
                         "kcal_target", "protein_g_target", "goal", "training_days", "training_time", "restrictions")}},
                     draft=("Ответь коротко на вопрос пользователя как тренер, опираясь только на факты. "
-                           "Если для ответа не хватает данных, скажи, чего не хватает."),
+                           "Если для ответа не хватает данных, скажи, чего не хватает. "
+                           "Сам тренировку не составляй и упражнения списком не предлагай: это делает команда "
+                           "«составь тренировку». Не говори, что что-то записал, запланировал или сохранил."),
                     history=history,
                 )
             except Exception:  # модель никогда не ломает ответ
                 log.exception("model fallback failed")
             if answer:
+                buttons: list[list[tuple[str, str]]] = []
+                if sess is None and len({w.lower() for w in EXERCISE_WORDS.findall(answer)}) >= 2:
+                    # модель всё-таки расписала упражнения: честно говорим, что плана за этим нет
+                    answer += "\n\nЭто совет текстом, в план он не записан. Настоящую тренировку составлю по кнопке."
+                    buttons = [[_btn("Составить тренировку", "gym:go")]]
                 await repo.remember_turn(c.s, "coach", answer, c.today)
-                return Reply(answer)
+                return Reply(answer, buttons)
         return Reply("Не уверен, что понял. " + T.NO_MODEL_MODE + "\n\n" + T.HELP)
 
     async def photo(self, s: AsyncSession, image: bytes, caption: str = "", mime: str = "image/jpeg",
@@ -1713,7 +1731,8 @@ class Coach:
         outdated = sess is not None and sess.status == "planned" and gym_plan and sess.plan_id != plan.id
         if sess is None or outdated or not (sess.planned or {}).get("exercises"):
             if plan is None or not plan.mode.startswith("gym"):
-                return Reply("На сегодня зал не запланирован. Напиши «иду в зал, есть 45 минут» — составлю тренировку.")
+                return Reply("Заносить пока нечего: тренировки на сегодня в плане нет. Составить?",
+                             [[_btn("Составить тренировку", "gym:go")]])
             await self._start_session_plan(c, plan)
             sess = await F.active_session(c.s, c.today)
             if sess is None:

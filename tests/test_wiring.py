@@ -34,7 +34,7 @@ async def test_flags_without_credentials(tmp_path):
 async def test_flags_with_credentials(tmp_path):
     (tmp_path / "openai-credentials.json").write_text(json.dumps({"access_token": "x"}))
     (tmp_path / "geekist-credentials.json").write_text(json.dumps({"access_token": "y"}))
-    parts = wiring.build(_settings(tmp_path, MODEL_ENABLED="1", GARMIN_ENABLED="1"))
+    parts = wiring.build(_settings(tmp_path, MODEL_ENABLED="1", GARMIN_ENABLED="1", GARMIN_WRITE_ENABLED="0"))
     assert parts.coach.provider_factory is not None
     assert parts.coach.provider_factory({}).name == "siwc"
     assert parts.coach.garmin_sync is not None
