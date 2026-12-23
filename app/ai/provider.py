@@ -160,7 +160,7 @@ def numbers_in_facts(value: Any) -> set[str]:
 
 def check_phrase(answer: str, draft: str, facts: dict) -> str | None:
     """Ответ модели, если каждое его число и время целиком есть в черновике или фактах."""
-    answer = (answer or "").strip()
+    answer = (answer or "").replace("**", "").strip()  # Telegram показывает разметку как есть
     if not answer or len(answer) > MAX_PHRASE_LEN:
         return None
     allowed = numbers_in(draft) | numbers_in_facts(facts)
@@ -286,6 +286,7 @@ class DbModelBudget:
         self.session_factory = session_factory
         self.daily_limit = daily_limit
         self.last_problem: str | None = None
+        self.exhausted = False  # дневной лимит вызовов кончился
 
     async def allow(self) -> bool:
         from sqlalchemy import select
@@ -322,6 +323,7 @@ class DbModelBudget:
             if self.daily_limit <= 0:
                 return False
             reserved = (await s.execute(stmt)).scalar_one_or_none()
+        self.exhausted = reserved is None
         return reserved is not None
 
     async def record(self, ok: bool, error_code: str = "") -> None:
@@ -419,6 +421,10 @@ class SiwcProvider:
     @property
     def last_problem(self) -> str | None:
         return self.budget.last_problem
+
+    @property
+    def exhausted(self) -> bool:
+        return bool(getattr(self.budget, "exhausted", False))
 
     async def _model(self) -> str:
         if self.model_slug:

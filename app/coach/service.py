@@ -1301,6 +1301,7 @@ class Coach:
         if PAST_WORKOUT_RE.search(text) and self.garmin_ready(c.prefs):
             await self._garmin_refresh(force=False)  # тренировка могла закончиться только что
         past = await W.history(c.s, c.today)
+        exhausted = False
         if c.prefs.get("model_enabled") and self.provider_factory is not None:
             answer: str | None = None
             sess = await F.active_session(c.s, c.today)
@@ -1323,6 +1324,7 @@ class Coach:
                            "подскажи подходящую. Не говори, что что-то записал, запланировал или сохранил."),
                     history=history,
                 )
+                exhausted = answer is None and getattr(provider, "exhausted", False) is True
             except Exception:  # модель никогда не ломает ответ
                 log.exception("model fallback failed")
             if answer:
@@ -1335,6 +1337,8 @@ class Coach:
                 return Reply(answer, buttons)
         if LAST_WORKOUT_RE.search(text):
             return await self.finalize(c, Reply(W.answer(past)))
+        if exhausted:
+            return await self.finalize(c, Reply(T.MODEL_LIMIT))
         return Reply("Не уверен, что понял. " + T.NO_MODEL_MODE + "\n\n" + T.HELP)
 
     async def photo(self, s: AsyncSession, image: bytes, caption: str = "", mime: str = "image/jpeg",

@@ -1094,3 +1094,18 @@ async def test_remake_keeps_owner_sets_and_shows_list(sims):
     assert shown.count("\n• ") == len(now["exercises"]) and "По 4 подхода" in shown
     await sim.say("составь тренировку с нуля")
     assert (await planned_now())["sets"] == 3
+
+
+async def test_model_limit_is_named(sims):
+    def tired(prefs: Any) -> Any:
+        class P:
+            exhausted = True
+
+            async def phrase(self, **k: Any) -> None:
+                return None
+
+        return P()
+
+    sim = await sims(at(WED, "10:05"), Coach(provider_factory=tired), model_enabled=True)
+    outs = texts(await sim.say("Как дела сейчас бро"))
+    assert "лимит свободных ответов кончился" in outs and "Не уверен" not in outs

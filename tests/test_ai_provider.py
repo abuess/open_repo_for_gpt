@@ -326,3 +326,7 @@ async def test_answer_mode_has_its_own_rules():
     assert "не утренняя сводка" in client.requests[-1]["instructions"]
     assert "Перепиши черновик" not in str(client.requests[-1])
     assert await p.phrase(**kw) is None  # черновик переписываем строго по его числам
+
+
+def test_markdown_bold_is_removed():
+    assert prov.check_phrase("Итог — **15 сентября**.", "15 сентября", {}) == "Итог — 15 сентября."
