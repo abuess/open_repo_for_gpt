@@ -33,6 +33,22 @@ GARMIN_EXERCISES: dict[str, tuple[str, str | None]] = {
     "lunge": ("LUNGE", "DUMBBELL_LUNGE"),
     "plank": ("PLANK", "PLANK"),
     "dead_bug": ("HIP_STABILITY", "DEAD_BUG"),
+    "bench_press": ("BENCH_PRESS", "BARBELL_BENCH_PRESS"),
+    "incline_db_press": ("BENCH_PRESS", "INCLINE_DUMBBELL_BENCH_PRESS"),
+    "butterfly": ("FLYE", None),
+    "face_pull": ("ROW", "FACE_PULL"),
+    "lateral_raise": ("LATERAL_RAISE", None),
+    "barbell_curl": ("CURL", "BARBELL_BICEPS_CURL"),
+    "db_curl": ("CURL", "DUMBBELL_BICEPS_CURL"),
+    "hammer_curl": ("CURL", "DUMBBELL_HAMMER_CURL"),
+    "triceps_pressdown": ("TRICEPS_EXTENSION", "TRICEPS_PRESSDOWN"),
+    "french_press": ("TRICEPS_EXTENSION", None),
+    "hyperextension": ("HYPEREXTENSION", None),
+    "calf_raise": ("CALF_RAISE", "STANDING_CALF_RAISE"),
+    "leg_extension": ("CRUNCH", "WEIGHTED_LEG_EXTENSIONS"),
+    "romanian_deadlift": ("DEADLIFT", "ROMANIAN_DEADLIFT"),
+    "hip_thrust": ("HIP_RAISE", "BARBELL_HIP_THRUST_WITH_BENCH"),
+    "cable_crunch": ("CRUNCH", "CABLE_CRUNCH"),
 }
 TIMED = {"plank": 30}  # держим по времени, а не на повторы
 NO_WEIGHT = {"assisted_pullup"}  # вес в гравитроне — это помощь, а не нагрузка
@@ -51,14 +67,15 @@ def workout_spec(planned: dict[str, Any], day: date, weights: dict[str, Any] | N
     if planned.get("warmup"):
         warm["notes"] = str(planned["warmup"])[:500]
     steps: list[dict[str, Any]] = [warm]
-    reps_text = str(planned.get("reps", "8–10"))
-    reps = int(reps_text.replace("–", "-").split("-")[-1])
-    sets = int(planned.get("sets", 2))
     rest = {"type": "rest", "restSeconds": int(planned.get("rest_s", 90))}
     for key in planned.get("exercises", []):
         ex = TR.CATALOG.get(key)
         if ex is None or key not in GARMIN_EXERCISES:
             continue
+        own = (planned.get("per") or {}).get(key) or {}  # свои подходы и повторы этого упражнения
+        reps_text = str(own.get("reps") or planned.get("reps", "8–10"))
+        reps = int(reps_text.replace("–", "-").split("-")[-1])
+        sets = int(own.get("sets") or planned.get("sets", 2))
         category, name = GARMIN_EXERCISES[key]
         step: dict[str, Any] = {"type": "interval", "exercise": {"category": category, **({"name": name} if name else {})}}
         if key in TIMED:

@@ -402,7 +402,7 @@ async def test_garmin_uses_confirmed_working_weight(sims):
     writer = FakeWriter()
     sim = await sims(at(WED, "09:30"), Coach(garmin_writer=writer), garmin_write_enabled=True)
     async with session_scope() as s:
-        old = TrainingSession(local_date=TUE, status="done", template="full_body", planned={})
+        old = TrainingSession(local_date=date(2026, 12, 21), status="done", template="full_body", planned={})
         s.add(old)
         await s.flush()
         s.add(ExerciseSet(session_id=old.id, position=1, exercise="жим в тренажёре", weight_kg=Decimal("42.5"), reps=8))
@@ -909,3 +909,113 @@ async def test_free_text_gets_capabilities(sims):
     sim = await sims(at(WED, "10:00"), Coach(provider_factory=photo_provider(seen)), model_enabled=True)
     await sim.say("Как дела сейчас бро")
     assert seen["facts"]["capabilities"]
+
+
+# ---------------------------------------------------------------------------- правки занятия словами
+
+
+async def planned_now() -> dict[str, Any]:
+    async with session_scope() as s:
+        sess = (await s.execute(select(TrainingSession).where(TrainingSession.status.in_(("planned", "active")))
+                                .order_by(TrainingSession.id.desc()).limit(1))).scalar_one()
+        plan = (await s.execute(select(DailyPlan).where(DailyPlan.is_current.is_(True), DailyPlan.local_date == sess.local_date)
+                                )).scalar_one()
+        assert plan.payload["session"] == sess.planned  # план дня и занятие не расходятся
+        return dict(sess.planned)
+
+
+async def test_owner_edits_workout(sims):
+    """Живой случай 23.12: просьбу про 4 подхода и пару упражнений бот пропустил мимо ушей."""
+    sim = await sims(at(WED, "03:40"))
+    outs = await sim.say("Составь тренировку")
+    assert "сделай обычную тренировку" in texts(outs)
+    before = await planned_now()
+    outs = await sim.say("Сегодня есть полтора часа\nДавай добавим по 4 подхода и еще пару упражнений")
+    after = await planned_now()
+    assert after["sets"] == 4 and len(after["exercises"]) == len(before["exercises"]) + 2
+    assert "Есть 90 минут" in texts(outs) and "По 4 подхода" in texts(outs) and "Добавил" in texts(outs)
+    # правки переживают утренние оценки и не удваиваются
+    sim.at("11:00")
+    await sim.say("Оценки 7 7 7 7 3")
+    outs = await sim.say("иду в зал")
+    again = await planned_now()
+    assert again["sets"] == 4 and set(after["exercises"]) <= set(again["exercises"]) and len(again["exercises"]) <= 8
+    # «отдых 2 минуты» — это не две минуты на зал
+    await sim.say("отдых 2 минуты")
+    now = await planned_now()
+    assert now["rest_s"] == 120 and now["minutes"] == again["minutes"]
+
+
+async def test_edit_questions_and_buttons(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("Оценки 7 7 7 7 3")
+    outs = await sim.say("убери тягу")
+    assert "Что именно убрать?" in texts(outs)
+    await sim.press("горизонтальная тяга")
+    assert "row" not in (await planned_now())["exercises"]
+    outs = await sim.say("добавь становую")
+    assert "Не нашёл в моём наборе" in texts(outs)
+    outs = await sim.say("замени сгибание ног сидя на бицепс")
+    assert "barbell_curl" in (await planned_now())["exercises"]
+    await sim.say("закончил")
+    n = await count(TrainingSession)
+    assert "уже сделана" in texts(await sim.say("добавь бицепс")) and await count(TrainingSession) == n
+
+
+async def test_owner_decides_against_advice(sims):
+    """Совет остаётся советом: сил мало — бот сомневается одной фразой, но зал даёт."""
+    sim = await sims(at(WED, "12:00"))
+    assert "прогулк" in texts(await sim.say("Оценки 3 5 5 5 5")).lower()
+    outs = await sim.say("иду в зал")
+    assert "решать тебе" in texts(outs) and "не советую" not in texts(outs) and "повторов" in texts(outs)
+    outs = await sim.say("сделай обычную тренировку")
+    assert "По 3 подхода" in texts(outs) and "сбавь веса" in texts(outs)
+    # вечернее «сил нет» — новое слово владельца, прежнее решение не держим
+    assert "прогулк" in texts(await sim.say("сил нет")).lower()
+    # день без зала — тоже не отказ
+    sim.at("12:00", days=1)
+    await sim.say("Оценки 7 7 7 7 3")
+    outs = await sim.say("составь тренировку")
+    assert "не советую" not in texts(outs) and "По 3 подхода" in texts(outs)
+
+
+async def test_pain_stays_a_hard_limit(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("Оценки 7 7 7 7 3")
+    await sim.say("болит колено")
+    outs = await sim.say("давай по 5 подходов")
+    assert "дискомфорт" in texts(outs)
+    assert "Остановимся" in texts(await sim.say("боль в груди"))
+    assert "повторов" not in texts(await sim.say("иду в зал"))
+
+
+async def test_yesterday_workout_changes_today(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("Оценки 7 7 7 7 3")
+    outs = await sim.say("Вчера качал грудь, спину, плечи и бицепс\nНапиши тренировку с учётом этого")
+    assert "другие мышцы" in texts(outs)
+    from app.training.edit import group_of
+    assert {group_of(k) for k in (await planned_now())["exercises"]} == {"legs", "core"}
+    assert await count(ExerciseSet) == 0  # рассказ в журнал не пишем
+
+
+async def test_model_finds_exercise_name(sims):
+    asked: list[dict[str, Any]] = []
+
+    def factory(prefs: Any) -> Any:
+        class P:
+            async def phrase(self, **k: Any) -> None:
+                return None
+
+            async def extract(self, **k: Any) -> dict[str, Any]:
+                asked.append(k)
+                return {"add": ["hyperextension"], "remove": [], "not_found": []}
+
+        return P()
+
+    sim = await sims(at(WED, "12:00"), Coach(provider_factory=factory), model_enabled=True)
+    await sim.say("Оценки 7 7 7 7 3")
+    outs = await sim.say("добавь разгибания спины на тренажёре")
+    assert "hyperextension" in (await planned_now())["exercises"] or not asked, texts(outs)
+    outs = await sim.say("добавь тренажёр для поясницы")
+    assert asked and "hyperextension" in (await planned_now())["exercises"]

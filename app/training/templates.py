@@ -10,6 +10,7 @@ class Exercise:
     key: str
     name: str
     equipment: str
+    groups: tuple[str, ...]  # мышцы; первая — основная
     knee_load: bool = False  # заметная нагрузка на колено
     swaps: tuple[str, ...] = ()
 
@@ -17,31 +18,62 @@ class Exercise:
 CATALOG: dict[str, Exercise] = {
     e.key: e
     for e in (
-        Exercise("chest_press", "жим в тренажёре", "тренажёр", swaps=("db_press", "pushup")),
-        Exercise("db_press", "жим гантелей лёжа", "гантели", swaps=("chest_press", "pushup")),
-        Exercise("pushup", "отжимания от скамьи", "свой вес", swaps=("chest_press",)),
-        Exercise("row", "горизонтальная тяга", "блок", swaps=("db_row", "machine_row")),
-        Exercise("db_row", "тяга гантели в наклоне с опорой", "гантели", swaps=("row",)),
-        Exercise("machine_row", "тяга в рычажном тренажёре", "тренажёр", swaps=("row",)),
-        Exercise("leg_curl", "сгибание ног сидя", "тренажёр", swaps=("lying_curl", "glute_bridge")),
-        Exercise("lying_curl", "сгибание ног лёжа", "тренажёр", swaps=("leg_curl",)),
-        Exercise("glute_bridge", "ягодичный мост", "свой вес", swaps=("leg_curl",)),
-        Exercise("lat_pulldown", "тяга верхнего блока", "блок", swaps=("assisted_pullup",)),
-        Exercise("assisted_pullup", "подтягивания в гравитроне", "тренажёр", swaps=("lat_pulldown",)),
-        Exercise("shoulder_press", "жим вверх в тренажёре", "тренажёр", swaps=("db_shoulder",)),
-        Exercise("db_shoulder", "жим гантелей сидя", "гантели", swaps=("shoulder_press",)),
-        Exercise("leg_press_short", "жим ногами в неполной амплитуде", "тренажёр", knee_load=True,
+        Exercise("chest_press", "жим в тренажёре", "тренажёр", ("chest",), swaps=("db_press", "pushup")),
+        Exercise("db_press", "жим гантелей лёжа", "гантели", ("chest",), swaps=("chest_press", "pushup")),
+        Exercise("pushup", "отжимания от скамьи", "свой вес", ("chest",), swaps=("chest_press",)),
+        Exercise("row", "горизонтальная тяга", "блок", ("back",), swaps=("db_row", "machine_row")),
+        Exercise("db_row", "тяга гантели в наклоне с опорой", "гантели", ("back",), swaps=("row",)),
+        Exercise("machine_row", "тяга в рычажном тренажёре", "тренажёр", ("back",), swaps=("row",)),
+        Exercise("leg_curl", "сгибание ног сидя", "тренажёр", ("legs",), swaps=("lying_curl", "glute_bridge")),
+        Exercise("lying_curl", "сгибание ног лёжа", "тренажёр", ("legs",), swaps=("leg_curl",)),
+        Exercise("glute_bridge", "ягодичный мост", "свой вес", ("legs",), swaps=("leg_curl",)),
+        Exercise("lat_pulldown", "тяга верхнего блока", "блок", ("back",), swaps=("assisted_pullup",)),
+        Exercise("assisted_pullup", "подтягивания в гравитроне", "тренажёр", ("back",), swaps=("lat_pulldown",)),
+        Exercise("shoulder_press", "жим вверх в тренажёре", "тренажёр", ("shoulders",), swaps=("db_shoulder",)),
+        Exercise("db_shoulder", "жим гантелей сидя", "гантели", ("shoulders",), swaps=("shoulder_press",)),
+        Exercise("leg_press_short", "жим ногами в неполной амплитуде", "тренажёр", ("legs",), knee_load=True,
                  swaps=("glute_bridge",)),
-        Exercise("squat", "приседания", "штанга", knee_load=True, swaps=("glute_bridge",)),
-        Exercise("lunge", "выпады", "гантели", knee_load=True, swaps=("glute_bridge",)),
-        Exercise("plank", "планка", "свой вес", swaps=("dead_bug",)),
-        Exercise("dead_bug", "«мёртвый жук»", "свой вес", swaps=("plank",)),
+        Exercise("squat", "приседания", "штанга", ("legs",), knee_load=True, swaps=("glute_bridge",)),
+        Exercise("lunge", "выпады", "гантели", ("legs",), knee_load=True, swaps=("glute_bridge",)),
+        Exercise("plank", "планка", "свой вес", ("core",), swaps=("dead_bug",)),
+        Exercise("dead_bug", "«мёртвый жук»", "свой вес", ("core",), swaps=("plank",)),
+        Exercise("bench_press", "жим штанги лёжа", "штанга", ("chest",), swaps=("db_press", "chest_press")),
+        Exercise("incline_db_press", "жим гантелей на наклонной скамье", "гантели", ("chest",),
+                 swaps=("db_press", "chest_press")),
+        Exercise("butterfly", "сведение рук в тренажёре", "тренажёр", ("chest",), swaps=("db_press",)),
+        Exercise("face_pull", "тяга к лицу", "блок", ("shoulders",), swaps=("lateral_raise",)),
+        Exercise("lateral_raise", "махи гантелей в стороны", "гантели", ("shoulders",), swaps=("face_pull",)),
+        Exercise("barbell_curl", "сгибание рук со штангой", "штанга", ("biceps",), swaps=("db_curl", "hammer_curl")),
+        Exercise("db_curl", "сгибание рук с гантелями", "гантели", ("biceps",), swaps=("barbell_curl", "hammer_curl")),
+        Exercise("hammer_curl", "сгибание рук «молоток»", "гантели", ("biceps",), swaps=("db_curl",)),
+        Exercise("triceps_pressdown", "разгибание рук на блоке", "блок", ("triceps",), swaps=("french_press",)),
+        Exercise("french_press", "французский жим", "штанга", ("triceps",), swaps=("triceps_pressdown",)),
+        Exercise("hyperextension", "гиперэкстензия", "свой вес", ("legs",), swaps=("glute_bridge",)),
+        Exercise("calf_raise", "подъём на носки", "тренажёр", ("legs",)),
+        Exercise("leg_extension", "разгибание ног", "тренажёр", ("legs",), knee_load=True, swaps=("leg_curl",)),
+        Exercise("romanian_deadlift", "румынская тяга", "штанга", ("legs",), swaps=("hyperextension",)),
+        Exercise("hip_thrust", "ягодичный мост со штангой", "штанга", ("legs",), swaps=("glute_bridge",)),
+        Exercise("cable_crunch", "скручивания на блоке", "блок", ("core",), swaps=("dead_bug",)),
     )
 }
 
 TEMPLATES: dict[str, tuple[str, ...]] = {
     "full_body": ("chest_press", "row", "leg_curl", "lat_pulldown", "shoulder_press", "plank"),
 }
+
+# Из чего выбирать, когда просят мышцу, а не упражнение. Порядок — предпочтение.
+POOL: dict[str, tuple[str, ...]] = {
+    "chest": ("chest_press", "butterfly", "bench_press", "incline_db_press", "db_press", "pushup"),
+    "back": ("row", "lat_pulldown", "db_row", "machine_row", "assisted_pullup"),
+    "legs": ("leg_curl", "glute_bridge", "calf_raise", "hyperextension", "hip_thrust", "romanian_deadlift",
+             "leg_press_short", "leg_extension", "squat", "lunge", "lying_curl"),
+    "shoulders": ("shoulder_press", "lateral_raise", "face_pull", "db_shoulder"),
+    "core": ("plank", "dead_bug", "cable_crunch"),
+    "biceps": ("barbell_curl", "hammer_curl", "db_curl"),
+    "triceps": ("triceps_pressdown", "french_press"),
+}
+# Вспомогательные мышцы устают вместе с основными.
+HELPERS = {"chest": "triceps", "shoulders": "triceps", "back": "biceps"}
 
 
 @dataclass(frozen=True)
@@ -101,10 +133,34 @@ def allowed(ex: Exercise, restrictions: list[str], excluded: set[str] | None = N
     return not (ex.knee_load and knee_limited(restrictions))
 
 
+def tired_groups(recent: set[str] | None) -> set[str]:
+    return set(recent or ()) | {HELPERS[g] for g in recent or () if g in HELPERS}
+
+
+def pick_more(current: list[str], n: int, restrictions: list[str], excluded: list[str] | None = None,
+              recent: set[str] | None = None, only_fresh: bool = False) -> list[str]:
+    """Ещё n упражнений: на мышцы, которых в занятии меньше и которые не работали вчера."""
+    banned, tired = excluded_keys(excluded), tired_groups(recent)
+    out: list[str] = []
+    order = list(POOL)
+    for _ in range(max(n, 0)):
+        have = [CATALOG[k].groups[0] for k in [*current, *out] if k in CATALOG]
+        for g in sorted(order, key=lambda g: (g in tired, have.count(g), order.index(g))):
+            if only_fresh and g in tired:
+                continue
+            key = next((k for k in POOL[g] if k not in current and k not in out
+                        and allowed(CATALOG[k], restrictions, banned)), None)
+            if key:
+                out.append(key)
+                break
+    return out
+
+
 def build_session(template: str, minutes: int, intensity: str, restrictions: list[str],
-                  excluded: list[str] | None = None) -> SessionPlan:
+                  excluded: list[str] | None = None, recent: set[str] | None = None) -> SessionPlan:
     """intensity: normal | light | short. Число упражнений зависит от времени.
-    Исключённое упражнение заменяется первой допустимой заменой, иначе выпадает."""
+    Исключённое упражнение заменяется первой допустимой заменой, иначе выпадает.
+    recent — мышцы, работавшие вчера: их упражнения уступают место остальным."""
     keys = TEMPLATES.get(template) or TEMPLATES["full_body"]
     banned = excluded_keys(excluded)
     pool: list[Exercise] = []
@@ -116,6 +172,14 @@ def build_session(template: str, minutes: int, intensity: str, restrictions: lis
                        and s not in keys), None)
         if ex is not None and ex not in pool:
             pool.append(ex)
+    tired = tired_groups(recent)
+    if tired:
+        fresh = [e.key for e in pool if e.groups[0] not in tired]
+        fresh += pick_more(fresh, len(pool) - len(fresh), restrictions, excluded, recent, only_fresh=True)
+        # Вчера было всё тело — выбирать не из чего, оставляем шаблон
+        tired = tired if len(fresh) >= 3 else set()
+        if tired:
+            pool = [CATALOG[k] for k in fresh]
     if minutes <= 30:
         count = 3
     elif minutes <= 45:
@@ -132,7 +196,7 @@ def build_session(template: str, minutes: int, intensity: str, restrictions: lis
     plan = SessionPlan(
         minutes=minutes,
         warmup="5 минут лёгкого велосипеда",
-        exercises=pool[:count],
+        exercises=sorted(pool[:count], key=lambda e: e.groups[0] == "core") if tired else pool[:count],
         rx=rx,
         stop_rule="Если разминка утомляет, на сегодня хватит.",
     )
@@ -154,18 +218,27 @@ def swap_for(key: str, restrictions: list[str], exclude: set[str],
     return None
 
 
-def render_session(plan: SessionPlan) -> str:
-    names = [e.name for e in plan.exercises]
+def render_session(plan: SessionPlan, per: dict | None = None) -> str:
+    """per — свои подходы и повторы у отдельных упражнений (правки владельца)."""
+    def title(e: Exercise) -> str:
+        own = (per or {}).get(e.key) or {}
+        extra = [f"подходов {own['sets']}"] if own.get("sets") else []
+        extra += [f"повторов {own['reps']}"] if own.get("reps") else []
+        return f"{e.name} ({', '.join(extra)})" if extra else e.name
+
+    names = [title(e) for e in plan.exercises]
     if len(names) > 1:
         listing = ", ".join(names[:-1]) + " и " + names[-1]
     else:
         listing = names[0] if names else "по самочувствию"
     rx = plan.rx
+    word = "подходу" if rx.sets == 1 else "подхода" if rx.sets < 5 else "подходов"
+    left = "повтор" if rx.rir == 1 else "повтора" if rx.rir < 5 else "повторов"
     lines = [
         f"Есть {plan.minutes} минут. Начни с {plan.warmup}.",
         f"Затем {listing}.",
-        f"По {rx.sets} подхода на {rx.reps} повторов, отдых {rx.rest_s} секунд, "
-        f"оставь {rx.rir} повтора в запасе.",
+        f"По {rx.sets} {word} на {rx.reps} повторов, отдых {rx.rest_s} секунд, "
+        + ("до отказа." if rx.rir == 0 else f"оставь {rx.rir} {left} в запасе."),
     ]
     lines += plan.notes
     lines.append(plan.stop_rule)
