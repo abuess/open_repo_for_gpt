@@ -32,7 +32,7 @@ CATEGORIES = {
     "CALF_RAISE": "подъём на носки", "HYPEREXTENSION": "гиперэкстензия", "CRUNCH": "скручивания", "SIT_UP": "подъём корпуса",
     "PLANK": "планка", "CORE": "корпус", "HIP_STABILITY": "корпус", "LEG_RAISE": "подъём ног",
 }
-LAST = 5
+LAST = 10
 
 
 def _sets(n: int) -> str:
@@ -115,6 +115,11 @@ async def history(s: AsyncSession, today: date) -> dict[str, Any]:
         month = (await s.execute(select(func.count()).select_from(GarminActivity).where(
             GarminActivity.local_date > today - timedelta(days=28), GarminActivity.local_date <= today))).scalar_one()
         out["тренировок_в_garmin_за_28_дней"] = month
+        total, first = (await s.execute(select(func.count(), func.min(GarminActivity.local_date)).where(
+            GarminActivity.local_date <= today))).one()
+        if total > len(rows):
+            out["это_не_вся_история"] = (f"Показаны последние {len(rows)} из загруженных {total}, самая ранняя — "
+                                         f"{when(first, today)}. В Garmin могут быть и более старые.")
     if own := await _own(s, today):
         out["дневник_бота"] = own
     return out

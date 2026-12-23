@@ -1109,3 +1109,14 @@ async def test_model_limit_is_named(sims):
     sim = await sims(at(WED, "10:05"), Coach(provider_factory=tired), model_enabled=True)
     outs = texts(await sim.say("Как дела сейчас бро"))
     assert "лимит свободных ответов кончился" in outs and "Не уверен" not in outs
+
+
+async def test_model_knows_history_is_cut(sims):
+    seen: dict[str, Any] = {}
+    sim = await sims(at(WED, "10:05"), Coach(provider_factory=photo_provider(seen)), model_enabled=True)
+    async with session_scope() as s:
+        for i in range(12):
+            s.add(GarminActivity(garmin_id=str(i), activity_type="cycling", local_date=date(2026, 8, 1 + i), duration_s=3600))
+    await sim.say("А до этого что было?")
+    past = seen["facts"]["past_workouts"]
+    assert len(past["garmin_от_новых_к_старым"]) == 10 and "10 из загруженных 12" in past["это_не_вся_история"]
