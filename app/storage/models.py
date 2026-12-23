@@ -119,6 +119,7 @@ class GarminActivity(Base):
     calories: Mapped[int | None] = mapped_column(Integer)
     steps: Mapped[int | None] = mapped_column(Integer)
     linked: Mapped[bool] = mapped_column(Boolean, default=False)  # уже связана с отчётом
+    details: Mapped[dict[str, Any]] = mapped_column(default=dict, server_default="{}")  # дистанция, пульс, подходы
     received_at: Mapped[datetime] = _now_col()
 
 

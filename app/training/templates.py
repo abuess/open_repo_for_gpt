@@ -255,22 +255,17 @@ def render_session(plan: SessionPlan, per: dict | None = None) -> str:
         own = (per or {}).get(e.key) or {}
         extra = [f"подходов {own['sets']}"] if own.get("sets") else []
         extra += [f"повторов {own['reps']}"] if own.get("reps") else []
-        return f"{e.name} ({', '.join(extra)})" if extra else e.name
+        name = e.name[:1].upper() + e.name[1:]
+        return f"• {name} ({', '.join(extra)})" if extra else f"• {name}"
 
-    names = [title(e) for e in plan.exercises]
-    if len(names) > 1:
-        listing = ", ".join(names[:-1]) + " и " + names[-1]
-    else:
-        listing = names[0] if names else "по самочувствию"
     rx = plan.rx
     word = "подходу" if rx.sets == 1 else "подхода" if rx.sets < 5 else "подходов"
     left = "повтор" if rx.rir == 1 else "повтора" if rx.rir < 5 else "повторов"
     lines = [
-        f"Есть {plan.minutes} минут. Начни с {plan.warmup}.",
-        f"Затем {listing}.",
-        f"По {rx.sets} {word} на {rx.reps} повторов, отдых {rx.rest_s} секунд, "
+        f"Есть {plan.minutes} минут. Начни с {plan.warmup}.\n",
+        *([title(e) for e in plan.exercises] or ["• Упражнения по самочувствию"]),
+        f"\nПо {rx.sets} {word} на {rx.reps} повторов, отдых {rx.rest_s} секунд, "
         + ("до отказа." if rx.rir == 0 else f"оставь {rx.rir} {left} в запасе."),
     ]
-    lines += plan.notes
-    lines.append(plan.stop_rule)
-    return " ".join(lines)
+    lines.append(" ".join([*plan.notes, plan.stop_rule]))
+    return "\n".join(lines)

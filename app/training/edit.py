@@ -138,6 +138,21 @@ def told_yesterday(text: str) -> bool:
     return re.search(r"\bвчера\b", t) is not None and _TRAINED.search(t) is not None
 
 
+_PAST_GYM = re.compile(r"\b(?:вчера|вчерашн\w*|(?:прошл|предыдущ|последн)\w* (?:раз|тренировк)\w*)\b")
+_NO_GYM = re.compile(r"\bне (?:по)?(?:тренил|тренировал|качал)\w*|\bне (?:занимал|ходил)\w*(?=$| в зал| на трен)|\b(?:это )?(?:фейк|выдумк|выдуман)\w*")
+_GYM_ABSENT = re.compile(r"\bне было(?=$| (?:(?:вчера|никак\w*) )*(?:тренировк|зал))")
+
+
+def denies_yesterday(text: str) -> bool:
+    """«Прошлой тренировки не было», «вчера не тренировался», «вчерашняя тренировка — фейк»."""
+    for raw in re.split(r"[.,;!?\n]", (text or "").lower()):
+        part = clean(raw)
+        if _PAST_GYM.search(part) and "недел" not in part and (
+                _NO_GYM.search(part) or (_GYM_ABSENT.search(part) and re.search(r"тренировк|\bзал", part))):
+            return True
+    return False
+
+
 def _yesterday_part(text: str) -> str:
     """Только фразы про вчера: «вчера грудь, сегодня хочу ноги» не должно дать ноги."""
     out, on = [], False
@@ -156,6 +171,9 @@ def yesterday_groups(turns: list[tuple[str, str, int]]) -> set[str]:
     «Это тренил вчера» относится к предыдущему фото или сообщению со списком упражнений."""
     out: set[str] = set()
     for i, (role, text, day) in enumerate(turns):
+        if role == "user" and day == 0 and denies_yesterday(text):
+            out = set()  # всё рассказанное раньше отменяется
+            continue
         if role != "user" or day != 0 or not told_yesterday(text):
             continue
         found = groups_in(_yesterday_part(text))

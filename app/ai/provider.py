@@ -54,7 +54,18 @@ HARD_RULES = """Жёсткие правила ответа:
 - Не придумывай числа, проценты, баллы готовности и оценки: используй только числа из черновика и фактов.
 - Никаких диагнозов и медицинских выводов.
 - Не обещай действий и функций, которых нет в facts.capabilities (если список передан).
+- Не начинай с имени, если уже называл его в последних репликах.
 - Без markdown-таблиц и заголовков. Не длиннее 1000 знаков."""
+
+ANSWER_RULES = """Это ответ на реплику в живой переписке, а не утренняя сводка. Эти правила важнее всего, что сказано выше:
+- Начни сразу с ответа на последнюю реплику. Если это просто слова, а не вопрос, ответь одной фразой.
+- План на сегодня, отбой, питание и главную задачу не пересказывай: человек их уже видел. Говори о них, только если о них спросили.
+- Не повторяй того, что уже сказал в этой переписке, даже другими словами.
+- Не начинай с имени, если уже называл его в последних репликах.
+- Данные, которые есть в facts, ты видишь: не говори, что у тебя их нет, и не проси прислать их. Если нужного там нет, скажи, чего именно.
+- Числа бери только из фактов и переписки. Новых не считай: никаких сумм, средних и процентов.
+- Никаких диагнозов и медицинских выводов. Не обещай функций, которых нет в facts.capabilities.
+- По-русски, на «ты», без таблиц и заголовков. Обычно хватает 2–5 предложений, не длиннее 800 знаков."""
 
 PHOTO_RULES = """Правила разбора фото:
 - Опиши, что видишь. Если это еда — назови продукты и примерный размер порции на фото.
@@ -71,7 +82,7 @@ class ModelProvider(Protocol):
     name: str
 
     async def phrase(
-        self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]]
+        self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]], answer: bool = False
     ) -> str | None: ...
 
     async def extract(self, *, text: str, context: dict, schema: dict, schema_name: str) -> dict | None: ...
@@ -356,7 +367,8 @@ class RulesOnly:
     name = "rules"
     last_problem: str | None = None
 
-    async def phrase(self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]]) -> str | None:
+    async def phrase(self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]],
+                     answer: bool = False) -> str | None:
         return None
 
     async def extract(self, *, text: str, context: dict, schema: dict, schema_name: str) -> dict | None:
@@ -373,7 +385,8 @@ class PaidApiProvider:
     name = "paid_api"
     last_problem: str | None = None
 
-    async def phrase(self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]]) -> str | None:
+    async def phrase(self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]],
+                     answer: bool = False) -> str | None:
         log.info("paid API provider is disabled; using rules")
         return None
 
@@ -457,16 +470,19 @@ class SiwcProvider:
         await self.budget.record(True)
         return result
 
-    async def phrase(self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]]) -> str | None:
-        full_instructions = f"{instructions.strip()}\n\n{HARD_RULES}".strip()
+    async def phrase(self, *, instructions: str, facts: dict, draft: str, history: list[tuple[str, str]],
+                     answer: bool = False) -> str | None:
+        """answer — ответить на последнюю реплику по фактам; иначе переписать готовый черновик."""
+        full_instructions = f"{instructions.strip()}\n\n{ANSWER_RULES if answer else HARD_RULES}".strip()
         payload = json.dumps({"facts": facts, "draft": draft}, ensure_ascii=False, default=str)
         items: list[dict[str, Any]] = [
             {
                 "role": "developer",
                 "content": (
+                    "Факты (JSON) и задание (draft) ниже, дальше переписка. Ответь на последнюю реплику.\n" if answer else
                     "Факты (JSON) и черновик ответа ниже. Перепиши черновик как реплику тренера: "
-                    "те же решения и числа, коротко, без новых чисел.\n" + payload
-                ),
+                    "те же решения и числа, коротко, без новых чисел.\n"
+                ) + payload,
             }
         ]
         for role, text in history[-HISTORY_TURNS:]:
@@ -475,7 +491,9 @@ class SiwcProvider:
 
         async def op(model: str) -> str | None:
             res = await self.client.respond(model=model, instructions=full_instructions, input=items)
-            return check_phrase(res.text, draft, facts)
+            # отвечая, можно ссылаться на числа из самой переписки: «твои 90 минут»
+            said = " ".join(t for _, t in history[-HISTORY_TURNS:]) if answer else ""
+            return check_phrase(res.text, f"{draft} {said}", facts)
 
         return await self._guarded(op)
 

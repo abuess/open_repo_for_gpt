@@ -21,6 +21,7 @@ from app.garmin.oauth import GarminAuthError, GarminReauthRequired
 log = logging.getLogger(__name__)
 
 MIN_INTERVAL = timedelta(minutes=10)
+LATEST_ACTIVITIES = 20
 RANGE_CHUNK_DAYS = 14
 PAGE_SIZE = 50
 MAX_PAGES = 20
@@ -406,7 +407,12 @@ class GarminSync:
             # границы по датам: если страница целиком старше начала — дальше не листаем
             if all(a.local_date is not None and a.local_date < start for a in batch):
                 break
-        return [a for a in out.values() if a.local_date is None or start <= a.local_date <= end]
+        found = [a for a in out.values() if a.local_date is None or start <= a.local_date <= end]
+        if found or required:
+            return found
+        # Давно не тренировался: в окне пусто, но последние тренировки тренеру всё равно нужны
+        res = await self._call(client, tool, {limit_key: min(LATEST_ACTIVITIES, page_size)} if limit_key else {}, report)
+        return [a for a in normalize_activities(res.payload()) if a.local_date is not None and a.local_date <= end]
 
     # --- запись в БД ---------------------------------------------------------------------
 
@@ -469,6 +475,7 @@ class GarminSync:
                 "duration_s": a.duration_s,
                 "calories": a.calories,
                 "steps": a.steps,
+                "details": a.details,
                 "received_at": now,
             }
             for a in acts

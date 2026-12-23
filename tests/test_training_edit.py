@@ -126,7 +126,7 @@ def test_own_sets_of_one_exercise_reach_garmin():
     spec = workout_spec(out.session, date(2026, 12, 23), {})
     assert spec != workout_spec({k: v for k, v in out.session.items() if k != "per"}, date(2026, 12, 23), {})
     plan = TR.SessionPlan(60, "разминки", [TR.CATALOG["barbell_curl"]], TR.Prescription(2, "8–10", 90, 3), "")
-    assert "сгибание рук со штангой (подходов 3)" in TR.render_session(plan, out.session["per"])
+    assert "• Сгибание рук со штангой (подходов 3)\n" in TR.render_session(plan, out.session["per"])
     assert change(out.session, "по 4 подхода").session.get("per") is None
 
 
@@ -231,3 +231,25 @@ def test_focus_line():
     assert line(["biceps", "triceps", "legs"], ["db_curl"]) == "Тренировка на руки и ноги."
     assert line(["legs"], ["row"]) == ""  # подобрать не вышло — не обещаем
     assert E.focus_line([{"op": "sets", "n": 4}], {"exercises": ["row"]}) == ""
+
+
+@pytest.mark.parametrize(("text", "denied"), [
+    ("Сделай пожалуйста по 4 подхода по 10-12. Прошлой тренировки не было, это фейк", True),
+    ("вчера не тренировался", True),
+    ("вчерашняя тренировка — фейк", True),
+    ("не было вчера тренировки", True),
+    ("вчера не ходил в зал", True),
+    ("вчера в зале не было сил", False),
+    ("вчера не ходил гулять", False),
+    ("на прошлой неделе не тренировался", False),
+    ("вчера качал грудь", False),
+    ("сегодня тренировки не было", False),
+])
+def test_denies_yesterday(text, denied):
+    assert E.denies_yesterday(text) is denied
+
+
+def test_denial_cancels_earlier_story():
+    turns = [("user", "вчера качал грудь", 0), ("coach", "Ок", 0), ("user", "прошлой тренировки не было, это фейк", 0)]
+    assert E.yesterday_groups(turns) == set()
+    assert E.yesterday_groups([*turns, ("user", "вчера качал спину", 0)]) == {"back"}

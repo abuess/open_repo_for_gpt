@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -1040,3 +1040,57 @@ async def test_new_focused_workout_is_not_described_as_edit(sims):
     assert "Тренировка на ноги." in outs and "обавил" not in outs and "убрал" not in outs
     # а правка показанного плана по-прежнему называет изменения
     assert "Добавил: " in texts(await sim.say("добавь бицепс"))
+
+
+def gym_in_september() -> GarminActivity:
+    return GarminActivity(
+        garmin_id="5", activity_type="strength_training", name="Город Силовая", local_date=date(2026, 9, 15),
+        start_at=datetime(2026, 9, 15, 17, 21, tzinfo=timezone.utc), duration_s=3537, calories=433,
+        details={"avg_hr": 114, "max_hr": 146, "exercises": [
+            {"category": "BENCH_PRESS", "sets": 7, "reps": 56, "max_kg": None},
+            {"category": "UNKNOWN", "sets": 11, "reps": 97, "max_kg": None}]})
+
+
+async def test_last_workout_is_visible(sims):
+    seen: dict[str, Any] = {}
+    sim = await sims(at(WED, "10:05"), Coach(provider_factory=photo_provider(seen)), model_enabled=True)
+    async with session_scope() as s:
+        s.add(gym_in_september())
+    await sim.say("Что скажешь по последней доступной тренировке?")
+    line = seen["facts"]["past_workouts"]["garmin_от_новых_к_старым"][0]
+    assert seen["answer"] is True and "15 сентября (99 дней назад), силовая, 59 минут" in line
+    assert "Жим от груди — 7 подходов, 56 повторов" in line and "Веса в Garmin не записаны" in line
+    assert "Город" not in str(seen["facts"])
+
+
+async def test_last_workout_without_model(sims):
+    sim = await sims(at(WED, "10:05"))
+    assert "пока не вижу" in texts(await sim.say("Что скажешь по последней тренировке?"))
+    async with session_scope() as s:
+        s.add(gym_in_september())
+    outs = texts(await sim.say("Что скажешь по последней тренировке?"))
+    assert "15 сентября" in outs and "новых тренировок в Garmin нет" in outs
+
+
+async def test_denied_workout_frees_muscles(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("Оценки 7 7 7 7 3")
+    await sim.say("Вчера качал грудь, спину, плечи и бицепс\nНапиши тренировку с учётом этого")
+    outs = texts(await sim.say("Сделай по 4 подхода. Прошлой тренировки не было, это фейк"))
+    now = await planned_now()
+    assert "не учитываю" in outs and "chest_press" in now["exercises"] and now["sets"] == 4
+
+
+async def test_remake_keeps_owner_sets_and_shows_list(sims):
+    sim = await sims(at(WED, "12:00"))
+    await sim.say("Оценки 7 7 7 7 3")
+    await sim.say("составь тренировку")
+    await sim.say("по 4 подхода")
+    await sim.say("добавь бицепс")
+    outs = texts(await sim.say("составь тренировку"))
+    now = await planned_now()
+    assert now["sets"] == 4 and "barbell_curl" not in now["exercises"] and "\n• " in outs
+    shown = texts(await sim.say("Окей, дай списком что делаем"))
+    assert shown.count("\n• ") == len(now["exercises"]) and "По 4 подхода" in shown
+    await sim.say("составь тренировку с нуля")
+    assert (await planned_now())["sets"] == 3

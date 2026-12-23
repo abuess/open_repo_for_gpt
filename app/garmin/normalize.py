@@ -133,6 +133,7 @@ class ActivityRecord:
     duration_s: int | None
     calories: int | None
     steps: int | None
+    details: dict[str, Any] = field(default_factory=dict)  # дистанция, пульс, подходы; без места и устройства
 
 
 # --- Примитивы ---------------------------------------------------------------------------
@@ -436,6 +437,27 @@ def _pick(sources: list[dict[str, Any]], *keys: str) -> Any:
     return None
 
 
+def _activity_details(node: dict[str, Any], sources: list[dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "distance_m": _int(_pick(sources, "distance", "distanceMeters")),
+        "avg_hr": _int(_pick(sources, "averageHR", "average_hr")),
+        "max_hr": _int(_pick(sources, "maxHR", "max_hr")),
+    }
+    sets = node.get("summarizedExerciseSets")
+    if isinstance(sets, list):
+        out["exercises"] = [
+            {
+                "category": str(x.get("category") or "UNKNOWN")[:40],
+                "sets": _int(x.get("sets")) or 0,
+                "reps": _int(x.get("reps")) or 0,
+                # Garmin отдаёт вес в граммах; 0 значит «не записан»
+                "max_kg": round(g / 1000, 1) if (g := _int(x.get("maxWeight"))) and g > 0 else None,
+            }
+            for x in sets[:30] if isinstance(x, dict)
+        ]
+    return {k: v for k, v in out.items() if v}
+
+
 def _activity_from(node: dict[str, Any]) -> ActivityRecord | None:
     gid = _pick([node], *ACTIVITY_ID_KEYS)
     if gid in (None, ""):
@@ -464,6 +486,7 @@ def _activity_from(node: dict[str, Any]) -> ActivityRecord | None:
         duration_s=_int(duration),
         calories=_int(_pick(sources, "calories", "activeKilocalories", "kcal")),
         steps=_int(_pick(sources, "steps", "totalSteps")),
+        details=_activity_details(node, sources),
     )
 
 

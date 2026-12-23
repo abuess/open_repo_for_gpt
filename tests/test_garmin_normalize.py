@@ -122,7 +122,7 @@ def test_activities_without_gps_and_device():
     assert a.local_date == date(2026, 12, 21)
     assert a.duration_s == 3540 and a.calories == 310 and a.steps == 1200
     fields = set(asdict(a))
-    assert fields == {"garmin_id", "activity_type", "name", "start_at", "local_date", "duration_s", "calories", "steps"}
+    assert fields == {"garmin_id", "activity_type", "name", "start_at", "local_date", "duration_s", "calories", "steps", "details"}
     assert "55.7" not in repr(a) and "3333333333" not in repr(a)
     # локальная дата по startTimeLocal, а не по UTC
     assert acts["1234567891"].local_date == date(2026, 12, 22)
@@ -178,3 +178,17 @@ def test_geekist_empty_sleep_does_not_invent_values():
     from app.garmin.normalize import normalize_daily
     recs = normalize_daily(_real_shape("sleep_history_empty"), today=date(2026, 12, 23))
     assert all(r.value is None for r in recs if r.metric.startswith("sleep"))
+
+
+def test_activity_details_keep_sets_but_not_place():
+    (a,) = normalize_activities({"data": [{
+        "activityId": 7, "activityName": "Город Силовая", "activityType": {"typeKey": "strength_training"},
+        "startTimeLocal": "2026-09-15 20:21:55", "startTimeGMT": "2026-09-15 17:21:55", "duration": 3537.4,
+        "distance": 0, "averageHR": 114, "maxHR": 146, "startLatitude": 55.7, "deviceId": 3333333333,
+        "summarizedExerciseSets": [
+            {"category": "BENCH_PRESS", "reps": 56, "sets": 7, "maxWeight": 60000},
+            {"category": "UNKNOWN", "reps": 97, "sets": 11, "maxWeight": 0}, "мусор"],
+    }]})
+    assert a.details == {"avg_hr": 114, "max_hr": 146, "exercises": [
+        {"category": "BENCH_PRESS", "sets": 7, "reps": 56, "max_kg": 60.0},
+        {"category": "UNKNOWN", "sets": 11, "reps": 97, "max_kg": None}]}

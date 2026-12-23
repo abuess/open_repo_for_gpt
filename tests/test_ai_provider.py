@@ -316,3 +316,13 @@ async def test_describe_photo_rejects_oversized_image():
     big = b"0" * (prov.MAX_IMAGE_BYTES + 1)
     assert await p.describe_photo(instructions="", image=big, mime="image/jpeg", caption="", facts={}) is None
     assert client.requests == []
+
+
+async def test_answer_mode_has_its_own_rules():
+    client = FakeClient(text="Твои 90 минут учёл.")
+    p = SiwcProvider(client, "m", MemoryBudget(10))
+    kw = {"instructions": "Начинай с плана на день.", "facts": {}, "draft": "Ответь.", "history": [("user", "есть 90 минут")]}
+    assert await p.phrase(**kw, answer=True) == "Твои 90 минут учёл."  # число из самой переписки
+    assert "не утренняя сводка" in client.requests[-1]["instructions"]
+    assert "Перепиши черновик" not in str(client.requests[-1])
+    assert await p.phrase(**kw) is None  # черновик переписываем строго по его числам

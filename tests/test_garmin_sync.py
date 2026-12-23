@@ -118,6 +118,21 @@ async def test_activities_pagination_by_offset():
     assert client.calls[0][1]["limit"] == 2 and client.calls[0][1]["startDate"] == "2026-12-20"
 
 
+async def test_old_activities_are_loaded_when_window_is_empty():
+    """Живой случай 23.12: последняя тренировка была в сентябре, и бот не видел ничего."""
+    old = copy.deepcopy(load("activities.json")["activities"][0])
+    old.update(activityId=5, startTimeLocal="2026-09-15 20:21:55", startTimeGMT="2026-09-15 17:21:55")
+
+    def handler(args):
+        return ok({"activities": [] if "startDate" in args else [old]})
+
+    client = FakeClient({"garmin_list_activities": handler})
+    out = await GarminSync(lambda: client, None, lambda: TODAY)._activities(
+        client, TOOLS[5], date(2026, 12, 20), TODAY, SyncReport())
+    assert [a.garmin_id for a in out] == ["5"]
+    assert client.calls[-1][1] == {"limit": 2}
+
+
 # --- с БД --------------------------------------------------------------------------------
 
 

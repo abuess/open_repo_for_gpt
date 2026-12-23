@@ -239,6 +239,7 @@ _PHRASES = {
         "боль в груди|давит в груди|темнеет в глазах|потерял сознание|обморок|"
         "онемела рука|сильное головокружение|задыхаюсь"
     ),
+    "show_plan": "покажи план|Окей, дай списком что делаем|Дай план - что делаем|что сегодня делаем|покажи тренировку",
 }
 
 
@@ -273,3 +274,11 @@ def test_garbage(text):
     assert parse_relative_day(text) == 0
     assert parse_clock_time(text) is None
     assert detect_intents(text) == []
+
+
+@pytest.mark.parametrize("text", [
+    "напиши план питания", "какие упражнения лучше для спины", "что делаем с коленом", "покажи план на неделю",
+    "Что скажешь по последней доступной тренировке?",
+])
+def test_not_show_plan(text):
+    assert "show_plan" not in detect_intents(text)
