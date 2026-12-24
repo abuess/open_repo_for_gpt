@@ -28,6 +28,7 @@ class DayInputs:
     # Garmin как дополнительный сигнал, только если данные свежие
     body_battery_morning: Decimal | None = None
     hrv_status: str | None = None
+    trained_yesterday: bool | None = None
 
 
 @dataclass
@@ -40,25 +41,22 @@ class Decision:
 
 
 def fatigue_level(d: DayInputs) -> str:
-    """high | moderate | normal | unknown. Выраженная усталость важнее хорошей мотивации."""
-    p = d.physical
-    if p is None and d.sleep_hours is None:
+    """high | moderate | normal | unknown. Высокий стресс сам по себе тренировку не отменяет:
+    решает физическое состояние, а стресс только упоминается в причинах."""
+    p, sleep, bb = d.physical, d.sleep_hours, d.body_battery_morning
+    if p is None and sleep is None:
         return "unknown"
-    if p is not None and p <= 3:
+    if (p is not None and p <= 2) or (sleep is not None and sleep < 4):
         return "high"
-    if d.sleep_hours is not None and d.sleep_hours < Decimal("5"):
-        return "high"
-    if p is not None and p <= 4 and (d.work_stress or 0) >= 8:
-        return "high"
-    if p is not None and p <= 5:
-        return "moderate"
-    if d.sleep_hours is not None and d.sleep_hours < Decimal("6"):
-        return "moderate"
-    if d.body_battery_morning is not None and d.body_battery_morning < 25:
-        return "moderate"
-    if (d.work_stress or 0) >= 9 or (d.mental is not None and d.mental <= 3):
+    if p is not None and p >= 6:
+        return "normal"  # человек говорит, что силы есть, — верим ему, а не часам
+    if (p is not None and p <= 4) or (sleep is not None and sleep < 5) or (bb is not None and bb < 15):
         return "moderate"
     return "normal"
+
+
+OFF_DAY = "день без зала"
+BONUS = "сил много, вчерашней тренировки не видно"
 
 
 def decide(d: DayInputs) -> Decision:
@@ -77,32 +75,28 @@ def decide(d: DayInputs) -> Decision:
         reasons.append(f"рабочий стресс {d.work_stress}/10")
     if d.sleep_hours is not None and d.sleep_hours < 6:
         reasons.append(f"сон {fmt_hours(d.sleep_hours)}")
-    if d.body_battery_morning is not None and d.body_battery_morning < 25:
+    if d.body_battery_morning is not None and d.body_battery_morning < 15:
         reasons.append(f"Body Battery утром {int(d.body_battery_morning)}")
 
     if not d.training_day:
-        if level == "high" and d.physical is not None and d.physical <= 2:
-            return Decision("rest", reasons + ["день без зала"])
-        return Decision("walk", reasons + ["день без зала"], minutes=20 if level == "normal" else 15)
+        fit = level == "normal" and d.physical is not None and d.physical >= 7
+        if d.physical is not None and d.physical <= 2:
+            return Decision("rest", reasons + [OFF_DAY])
+        if not (fit and d.trained_yesterday is False and not d.pain):
+            return Decision("walk", reasons + [OFF_DAY], minutes=20)
+        reasons.append(BONUS)
 
+    minutes = d.minutes_available or 60
     if level == "unknown":
-        return Decision("gym_light", ["нет сегодняшней оценки"], tentative=True,
-                        minutes=d.minutes_available, intensity="light")
+        reasons = ["нет сегодняшней оценки"]
     if level == "high":
         if d.physical is not None and d.physical <= 2:
             return Decision("rest", reasons, tentative=True)
         return Decision("walk", reasons, tentative=True, minutes=15)
-
-    minutes = d.minutes_available or 60
-    if level == "moderate" and not d.pain and d.physical is not None and d.physical >= 6:
-        # Тело готово, но давит стресс или сон: короткая сессия с запасом повторов.
-        return Decision("gym_short", reasons, minutes=min(minutes, 45), intensity="short")
     if level == "moderate" or d.pain:
         if d.pain:
             reasons.append("есть дискомфорт — только движения без боли")
-        # Сил 4/10 и меньше: лёгкий зал только предварительно — решаем ближе к вечеру
-        low = d.physical is not None and d.physical <= 4
-        return Decision("gym_light", reasons, minutes=min(minutes, 45), intensity="light", tentative=low)
+        return Decision("gym_light", reasons, minutes=min(minutes, 45), intensity="light")
     if minutes < 45:
         return Decision("gym_short", reasons + [f"есть {minutes} минут"], minutes=minutes, intensity="short")
     return Decision("gym", reasons, minutes=minutes, intensity="normal")

@@ -191,25 +191,29 @@ def build_session(template: str, minutes: int, intensity: str, restrictions: lis
         tired = tired if len(fresh) >= 3 else set()
         if tired:
             pool = [CATALOG[k] for k in fresh]
+    extra = 0 if minutes < 75 else 1 if minutes < 100 else 2  # больше времени — больше работы
     if minutes <= 30:
         count = 3
     elif minutes <= 45:
         count = 4
     else:
+        if intensity == "normal":
+            keys = [e.key for e in pool]
+            pool += [CATALOG[k] for k in pick_more(keys, extra, restrictions, excluded, recent if tired else None)]
         count = len(pool)
     if intensity == "light":
-        count = min(count, 4)
+        count = min(count, 4 + min(extra, 1))
         rx = Prescription(sets=2, reps="10–12", rest_s=90, rir=4)
     elif intensity == "short":
         rx = Prescription(sets=2, reps="8–10", rest_s=90, rir=3)
     else:
-        rx = Prescription(sets=3, reps="8–10", rest_s=90, rir=2)
+        rx = Prescription(sets=3, reps="8–10", rest_s=120 if extra == 2 else 90, rir=2)
     plan = SessionPlan(
         minutes=minutes,
         warmup="5 минут лёгкого велосипеда",
-        exercises=sorted(pool[:count], key=lambda e: e.groups[0] == "core") if tired else pool[:count],
+        exercises=sorted(pool[:count], key=lambda e: e.groups[0] == "core") if tired or extra else pool[:count],
         rx=rx,
-        stop_rule="Если разминка утомляет, на сегодня хватит.",
+        stop_rule="Если разминка утомляет, на сегодня хватит." if intensity == "light" else "",
     )
     if knee_limited(restrictions):
         plan.notes.append("Колено: только движения без дискомфорта.")
@@ -262,10 +266,10 @@ def render_session(plan: SessionPlan, per: dict | None = None) -> str:
     word = "подходу" if rx.sets == 1 else "подхода" if rx.sets < 5 else "подходов"
     left = "повтор" if rx.rir == 1 else "повтора" if rx.rir < 5 else "повторов"
     lines = [
-        f"Есть {plan.minutes} минут. Начни с {plan.warmup}.\n",
+        f"Тренировка на {plan.minutes} минут. Начни с {plan.warmup}.\n",
         *([title(e) for e in plan.exercises] or ["• Упражнения по самочувствию"]),
         f"\nПо {rx.sets} {word} на {rx.reps} повторов, отдых {rx.rest_s} секунд, "
         + ("до отказа." if rx.rir == 0 else f"оставь {rx.rir} {left} в запасе."),
     ]
-    lines.append(" ".join([*plan.notes, plan.stop_rule]))
-    return "\n".join(lines)
+    lines.append(" ".join(x for x in [*plan.notes, plan.stop_rule] if x))
+    return "\n".join(lines).rstrip()

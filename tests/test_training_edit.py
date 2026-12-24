@@ -106,7 +106,7 @@ def test_sets_and_more_exercises():
     b = base()
     out = change(b, "по 4 подхода и ещё пару упражнений")
     assert out.session["sets"] == 4 and len(out.session["exercises"]) == len(b["exercises"]) + 2
-    assert b["sets"] == 2 and len(b["exercises"]) == 4  # исходный план не испорчен
+    assert b == base() and b["sets"] == 2  # исходный план не испорчен
 
 
 def test_repeat_on_new_base_does_not_double():
@@ -141,7 +141,7 @@ def test_excluded_needs_yes_and_knee_gets_warning():
     assert out.ask_force == [("squat", "")] and not out.ops
     forced = E.apply_ops(base(), [{"op": "add", "keys": ["squat"], "groups": [], "force": True}], lim)
     assert "squat" in forced.session["exercises"]
-    assert "колено" in E.doubt(base(), forced.session, lim, 90, True)
+    assert "колено" in E.doubt(base(), forced.session, lim, 90)
 
 
 def test_profile_permission_beats_exclusion_and_knee():
@@ -151,7 +151,7 @@ def test_profile_permission_beats_exclusion_and_knee():
     assert not TR.allowed(TR.CATALOG["leg_extension"], KNEE, banned) and not TR.allowed(TR.CATALOG["squat"], [], banned)
     out = change(base(), "тренировку хочу на ноги", E.Limits(KNEE, excluded))
     assert "leg_press_short" in out.session["exercises"] and "squat" not in out.session["exercises"]
-    assert "колено" not in E.doubt(base(), out.session, E.Limits(KNEE, excluded), 90, True)  # уже разрешено
+    assert "колено" not in E.doubt(base(), out.session, E.Limits(KNEE, excluded), 90)  # уже разрешено
 
 
 def test_deadlift_and_barbell_row():
@@ -172,7 +172,7 @@ def test_limits_and_time_doubt():
     out = change(base(), "9 подходов и 10 упражнений")
     assert out.session["sets"] == E.MAX_SETS and out.notes
     assert len(out.session["exercises"]) <= E.MAX_EXERCISES
-    assert "минут" in E.doubt(base(), out.session, E.Limits(KNEE), 60, False)
+    assert "минут" in E.doubt(base(), out.session, E.Limits(KNEE), 60)
 
 
 # --- вчерашняя нагрузка ----------------------------------------------------------------

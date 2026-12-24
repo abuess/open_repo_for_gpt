@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from sqlalchemy import func, select
 
+from app.ai.provider import ChatReply
 from app.coach.service import Coach
 from app.domain import clock
 from app.sim import STRANGER_ID, Sim
@@ -113,10 +114,10 @@ async def test_day_one_dialog(sims):
     reply = texts(outs)
     assert "Прогулку за вчера отметил" in reply
     assert "4/10" in reply and "9/10" in reply
-    assert "прогулк" in reply.lower()
+    assert "План: " in reply and "30 минут" in reply  # усталость облегчает зал, а не отменяет
     assert "2600" in reply and "170" in reply
     assert "00:00" in reply and "23:30" in reply
-    assert "Беру прогулку" in labels(outs)
+    assert "Иду в зал" in labels(outs)
 
     async with session_scope() as s:
         walk = (await s.execute(select(Commitment).where(Commitment.due_date == TUE, Commitment.kind == "walk"))).scalar_one()
@@ -275,6 +276,8 @@ def broken_provider(prefs: dict[str, Any]) -> Any:
         async def phrase(self, **k: Any) -> str:
             raise RuntimeError("model down")
 
+        chat = phrase
+
     return P()
 
 
@@ -382,8 +385,8 @@ async def test_workout_request_makes_real_plan(sims):
 
     def inventor(prefs: Any) -> Any:
         class P:
-            async def phrase(self, **k: Any) -> str:
-                return "Тренировка «Тест»: жим гантелей сидя, тяга блока, сгибание рук."
+            async def chat(self, **k: Any) -> ChatReply:
+                return ChatReply("Тренировка «Тест»: жим гантелей сидя, тяга блока, сгибание рук.")
 
         return P()
 
@@ -392,7 +395,7 @@ async def test_workout_request_makes_real_plan(sims):
     # модель всё же расписала упражнения — бот честно говорит, что это не план
     outs = await sim.say("Что думаешь про плечи и спину")
     assert "в план он не записан" in texts(outs) and "Составить тренировку" in labels(outs)
-    outs = await sim.say("Еще раз - тренировка для теста записи")
+    outs = await sim.press("Составить тренировку")
     assert "Занести в Garmin" in labels(outs) and "Тест" not in texts(outs)
     assert "Full Body 23.12" in texts(await sim.say("занеси тренировку в гармин"))
     assert "Сохранил" in texts(await sim.press("Сохранить в Garmin")) and len(writer.created) == 1
@@ -813,8 +816,7 @@ async def test_briefing_keeps_agreed_plan(sims):
 async def test_stale_accept_button_does_not_accept_new_plan(sims):
     sim = await sims(at(WED, "12:00"))
     await sim.say("Оценки 2 3 3 3 9")
-    _, old_accept = sim.find_button("Беру прогулку") if any(
-        "Беру прогулку" in labels([o]) for o in sim.outbox_log) else sim.find_button("Принято")
+    _, old_accept = sim.find_button("Отдыхаю")
     await sim.say("Сил уже 8, иду в зал")
     await sim.callback(old_accept)
     assert "изменился" in sim.last().text
@@ -834,8 +836,8 @@ async def test_garmin_save_refuses_cancelled_session(sims):
 
 def echo_provider(prefs: dict[str, Any]) -> Any:
     class P:
-        async def phrase(self, **k: Any) -> str:
-            return "Нормально, Владелец. Как самочувствие?"
+        async def chat(self, **k: Any) -> ChatReply:
+            return ChatReply("Нормально, Владелец. Как самочувствие?")
 
     return P()
 
@@ -865,9 +867,9 @@ def photo_provider(seen: dict[str, Any]) -> Any:
                 seen.update(k)
                 return "Вижу лосось с картофелем и овощами — примерно 500–650 ккал."
 
-            async def phrase(self, **k: Any) -> str:
+            async def chat(self, **k: Any) -> ChatReply:
                 seen.update(k)
-                return "Ок."
+                return ChatReply("Ок.")
 
         return P()
 
@@ -928,18 +930,18 @@ async def test_owner_edits_workout(sims):
     """Живой случай 23.12: просьбу про 4 подхода и пару упражнений бот пропустил мимо ушей."""
     sim = await sims(at(WED, "03:40"))
     outs = await sim.say("Составь тренировку")
-    assert "сделай обычную тренировку" in texts(outs)
+    assert "Тренировка на 60 минут" in texts(outs)  # без оценок — обычный зал, а не «на всякий случай лёгкий»
     before = await planned_now()
     outs = await sim.say("Сегодня есть полтора часа\nДавай добавим по 4 подхода и еще пару упражнений")
     after = await planned_now()
-    assert after["sets"] == 4 and len(after["exercises"]) == len(before["exercises"]) + 2
-    assert "Есть 90 минут" in texts(outs) and "По 4 подхода" in texts(outs) and "Добавил" in texts(outs)
+    assert after["sets"] == 4 and len(after["exercises"]) >= len(before["exercises"]) + 2
+    assert "Тренировка на 90 минут" in texts(outs) and "По 4 подхода" in texts(outs) and "Добавил" in texts(outs)
     # правки переживают утренние оценки и не удваиваются
     sim.at("11:00")
     await sim.say("Оценки 7 7 7 7 3")
     outs = await sim.say("иду в зал")
     again = await planned_now()
-    assert again["sets"] == 4 and set(after["exercises"]) <= set(again["exercises"]) and len(again["exercises"]) <= 8
+    assert again["sets"] == 4 and sorted(after["exercises"]) == sorted(again["exercises"])
     # «отдых 2 минуты» — это не две минуты на зал
     await sim.say("отдых 2 минуты")
     now = await planned_now()
@@ -963,15 +965,18 @@ async def test_edit_questions_and_buttons(sims):
 
 
 async def test_owner_decides_against_advice(sims):
-    """Совет остаётся советом: сил мало — бот сомневается одной фразой, но зал даёт."""
+    """Совет остаётся советом: сил мало — бот предлагает вариант легче, но в зал пускает."""
     sim = await sims(at(WED, "12:00"))
-    assert "прогулк" in texts(await sim.say("Оценки 3 5 5 5 5")).lower()
+    assert "лёгкий зал" in texts(await sim.say("Оценки 3 5 5 5 5"))
     outs = await sim.say("иду в зал")
-    assert "решать тебе" in texts(outs) and "не советую" not in texts(outs) and "повторов" in texts(outs)
+    assert "не советую" not in texts(outs) and "повторов" in texts(outs)
     outs = await sim.say("сделай обычную тренировку")
     assert "По 3 подхода" in texts(outs) and "сбавь веса" in texts(outs)
     # вечернее «сил нет» — новое слово владельца, прежнее решение не держим
-    assert "прогулк" in texts(await sim.say("сил нет")).lower()
+    assert "По 3 подхода" not in texts(await sim.say("сил нет"))
+    async with session_scope() as s:
+        plan = (await s.execute(select(DailyPlan).where(DailyPlan.is_current.is_(True)))).scalar_one()
+        assert plan.mode != "gym"
     # день без зала — тоже не отказ
     sim.at("12:00", days=1)
     await sim.say("Оценки 7 7 7 7 3")
@@ -1016,7 +1021,7 @@ async def test_model_finds_exercise_name(sims):
 
     def factory(prefs: Any) -> Any:
         class P:
-            async def phrase(self, **k: Any) -> None:
+            async def chat(self, **k: Any) -> None:
                 return None
 
             async def extract(self, **k: Any) -> dict[str, Any]:
@@ -1058,7 +1063,7 @@ async def test_last_workout_is_visible(sims):
         s.add(gym_in_september())
     await sim.say("Что скажешь по последней доступной тренировке?")
     line = seen["facts"]["past_workouts"]["garmin_от_новых_к_старым"][0]
-    assert seen["answer"] is True and "15 сентября (99 дней назад), силовая, 59 минут" in line
+    assert "15 сентября (99 дней назад), силовая, 59 минут" in line
     assert "Жим от груди — 7 подходов, 56 повторов" in line and "Веса в Garmin не записаны" in line
     assert "Город" not in str(seen["facts"])
 
@@ -1101,7 +1106,7 @@ async def test_model_limit_is_named(sims):
         class P:
             exhausted = True
 
-            async def phrase(self, **k: Any) -> None:
+            async def chat(self, **k: Any) -> None:
                 return None
 
         return P()
@@ -1120,3 +1125,160 @@ async def test_model_knows_history_is_cut(sims):
     await sim.say("А до этого что было?")
     past = seen["facts"]["past_workouts"]
     assert len(past["garmin_от_новых_к_старым"]) == 10 and "10 из загруженных 12" in past["это_не_вся_история"]
+
+
+# ---------------------------------------------------------------------------- живой разговор (24.12)
+
+THU = date(2026, 12, 24)
+
+
+class Talker:
+    """Модель по сценарию: отдаёт заготовленные ответы и запоминает, что ей показали."""
+
+    def __init__(self, *replies: ChatReply) -> None:
+        self.replies, self.asked = list(replies), []
+
+    def __call__(self, prefs: Any) -> Any:
+        return self
+
+    async def chat(self, **k: Any) -> ChatReply | None:
+        self.asked.append(k)
+        return self.replies.pop(0) if self.replies else None
+
+    async def phrase(self, **k: Any) -> None:
+        return None
+
+
+async def eaten() -> tuple[int | None, int | None]:
+    async with session_scope() as s:
+        c = await Coach().ctx(s, at(THU, "20:00"))
+        e = (await Coach()._day_total(c, THU)).eaten
+        return (int(e.kcal) if e.kcal is not None else None, int(e.protein_g) if e.protein_g is not None else None)
+
+
+async def test_snack_is_added_to_the_day(sims):
+    talk = Talker(ChatReply("Сушки — это почти чистые углеводы.", [
+        {"type": "food_add", "name": "сушки 50 г", "kcal": 190, "protein_g": 5, "approx": True}]))
+    sim = await sims(at(THU, "15:00"), Coach(provider_factory=talk), model_enabled=True)
+    await sim.say("итого 1250 ккал и 70 г белка")  # короткая команда: модель не нужна
+    assert not talk.asked and await eaten() == (1250, 70)
+    out = texts(await sim.say("Съел 50 грамм сушек, прибавь"))
+    assert "почти чистые углеводы" in out
+    assert "✓ Записал: сушки 50 г — примерно 190 ккал и 5 г белка." in out and "Всего за сегодня: 1440 ккал и 75 г белка" in out
+    assert await eaten() == (1440, 75)
+    # модель видела и прошлые реплики, и уже записанное
+    assert "итого 1250 ккал и 70 г белка" in [t for _, t in talk.asked[0]["history"]]
+    assert "1250 ккал" in talk.asked[0]["facts"]["еда_сегодня"]["всего"]
+
+
+async def test_rules_add_small_number_instead_of_replacing(sims):
+    sim = await sims(at(THU, "15:00"))
+    await sim.say("1250 и 70 белка")
+    assert await eaten() == (1250, 70)
+    out = texts(await sim.say("150 ккал 0 белка запиши"))
+    assert await eaten() == (1400, 70) and "Прибавил" in out
+    await sim.say("итого 150 ккал и 0 г белка")  # подсказанная ботом фраза действительно работает
+    assert await eaten() == (150, 0)
+
+
+async def test_food_delete_restores_previous_numbers(sims):
+    talk = Talker(ChatReply("Понял.", [{"type": "food_total", "kcal": 150, "protein_g": 0}]))
+    sim = await sims(at(THU, "15:00"), Coach(provider_factory=talk), model_enabled=True)
+    await sim.say("итого 1250 ккал и 70 г белка")
+    await sim.say("ну запиши 150 то что выше")
+    assert await eaten() == (150, 0)
+    rows = (await _food_rows())
+    talk.replies.append(ChatReply("Поправил.", [{"type": "food_delete", "id": f"s{rows[-1]}"}]))
+    out = texts(await sim.say("не то, верни как было"))
+    assert "✓ Убрал" in out and await eaten() == (1250, 70)
+
+
+async def _food_rows() -> list[int]:
+    async with session_scope() as s:
+        return list((await s.execute(select(FoodSnapshot.id).where(FoodSnapshot.superseded.is_(False))
+                                     .order_by(FoodSnapshot.id))).scalars())
+
+
+async def test_button_says_what_was_marked_and_stays_in_history(sims):
+    talk = Talker(ChatReply("Вчерашнюю прогулку."))
+    sim = await sims(at(WED, "20:00"), Coach(provider_factory=talk), model_enabled=True)
+    async with session_scope() as s:
+        s.add(Commitment(due_date=WED, kind="walk", text="прогулка 15 минут", status="agreed"))
+    sim.at("09:15", days=1)
+    await sim.job("briefing")
+    assert "Прогулка была" in labels([sim.last()]) and "Да" not in labels([sim.last()])
+    out = texts(await sim.press("Прогулка была"))
+    assert "за вчера" in out and "прогулка 15 минут" in out and "сделано" in out
+    await sim.say("Что отметил?")
+    said = [t for _, t in talk.asked[-1]["history"]]
+    assert "[кнопка] Прогулка была" in said and any("прогулка 15 минут" in t for t in said)
+    assert any("Вчера по плану была прогулка" in t for t in said)  # сама сводка тоже в истории
+
+
+async def test_day_off_with_energy_offers_gym(sims):
+    sim = await sims(at(THU, "12:00"))
+    outs = await sim.say("Оценки 9 8 8 9 3")
+    assert "Предлагаю зал" in texts(outs) and "Иду в зал" in labels(outs)
+    async with session_scope() as s:  # предложение, а не обещание: завтра за пропуск не спросят
+        assert not (await s.execute(select(Commitment).where(Commitment.kind == "gym"))).scalars().all()
+    outs = await sim.press("Иду в зал")
+    assert "\n• " in texts(outs) and "не советую" not in texts(outs)
+    async with session_scope() as s:
+        assert (await s.execute(select(Commitment).where(Commitment.kind == "gym"))).scalar_one().status == "agreed"
+
+
+async def test_menu_gym_opens_workout_on_day_off(sims):
+    sim = await sims(at(THU, "12:00"))
+    outs = await sim.say("Зал")
+    assert "\n• " in texts(outs) and "Начал" in labels(outs)
+    outs = await sim.say("есть 120 минут")
+    assert "Тренировка на 120 минут" in texts(outs) and "\n• " in texts(outs)
+
+
+async def test_model_workout_goes_through_code(sims):
+    talk = Talker(ChatReply("Погнали.", [{"type": "workout", "minutes": 120, "add": ["barbell_curl"]}]))
+    sim = await sims(at(THU, "12:00"), Coach(provider_factory=talk), model_enabled=True)
+    outs = await sim.say("слушай, а давай всё-таки сегодня потренируемся часа два и бицепс туда")
+    sp = await planned_now()
+    assert texts(outs).startswith("Погнали.") and "barbell_curl" in sp["exercises"] and sp["minutes"] == 120
+    assert "Начал" in labels(outs)
+
+
+async def test_bad_action_does_not_spoil_the_rest(sims):
+    talk = Talker(ChatReply("Ок.\n✓ Записал: борщ — 900 ккал.", [
+        {"type": "weight", "value": 9000}, {"type": "launch"}, {"type": "sleep", "hours": 7.5}]))
+    sim = await sims(at(THU, "12:00"), Coach(provider_factory=talk), model_enabled=True)
+    out = texts(await sim.say("в общем вешу я 9000, а поспал семь с половиной"))
+    assert "борщ" not in out and "✓ Записал сон: 7,5 ч." in out and "Не получилось записать: вес" in out
+    async with session_scope() as s:
+        row = (await s.execute(select(Checkin).where(Checkin.local_date == THU))).scalar_one()
+        assert row.sleep_hours == Decimal("7.5")
+
+
+async def test_false_claim_is_corrected(sims):
+    sim = await sims(at(THU, "12:00"), Coach(provider_factory=Talker(ChatReply("Записал, красавчик."))), model_enabled=True)
+    assert "ничего не записано" in texts(await sim.say("ну как тебе мой обед сегодня, норм?"))
+
+
+async def test_messages_are_answered_in_turn(sims):
+    """Два сообщения подряд: второе должно видеть первое и ответ на него."""
+    import asyncio
+
+    class Slow(Talker):
+        async def chat(self, **k: Any) -> ChatReply | None:
+            await asyncio.sleep(0.05)
+            return await super().chat(**k)
+
+    talk = Slow(ChatReply("Первый ответ."), ChatReply("Второй ответ."))
+    sim = await sims(at(THU, "12:00"), Coach(provider_factory=talk), model_enabled=True)
+    await asyncio.gather(sim.say("слушай, как думаешь, сушки это вредно?"), sim.say("ну и сколько их можно за день-то?"))
+    second = [t for _, t in talk.asked[1]["history"]]
+    assert "Первый ответ." in second and len(talk.asked) == 2
+
+
+async def test_skip_in_talk_does_not_push_a_walk(sims):
+    talk = Talker(ChatReply("Отдыхай.", [{"type": "skip_workout"}]))
+    sim = await sims(at(WED, "18:00"), Coach(provider_factory=talk), model_enabled=True)
+    await sim.say("Оценки 6 6 6 6 4")
+    out = texts(await sim.say("да ну его, не хочу я никуда сегодня идти"))
+    assert "✓ Зал на сегодня снял." in out and "прогул" not in out

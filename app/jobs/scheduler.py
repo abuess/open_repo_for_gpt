@@ -113,10 +113,13 @@ class Jobs:
                 log.exception("job %s: не удалось отметить слот", kind)
             return "failed"
         result = await outbox.deliver(claimed, reply, self.sender, fresh.get("delivery_mode") or "off")
-        if result == "sent" and reply.link and claimed.message_id:
+        if result == "sent":
             async with session_scope() as s:
-                entity, eid, d = reply.link
-                await repo.link_message(s, claimed.message_id, entity, eid, d)
+                if reply.link and claimed.message_id:
+                    entity, eid, d = reply.link
+                    await repo.link_message(s, claimed.message_id, entity, eid, d)
+                if reply.text and not reply.remembered:  # на напоминание могут ответить: разговор должен его помнить
+                    await repo.remember_turn(s, "coach", reply.text, now.date())
         return result
 
     # -------------------------------------------------------------- построители сообщений
@@ -171,7 +174,7 @@ class Jobs:
         if done:
             return None
         return Reply(f"Через час зал ({self.coach.training_time(await self.coach.ctx(s, now))}). Как силы сейчас, от 0 до 10? "
-                     "Если меньше 5 — заменим на прогулку.",
+                     "По ответу подберу нагрузку.",
                      [[("Иду в зал", "gym:go"), ("Изменить план", "plan:change")]])
 
     async def _build_sleep(self, s: Any, now: datetime, prefs: dict[str, Any]) -> Reply | None:

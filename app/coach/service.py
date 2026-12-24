@@ -1,7 +1,8 @@
 """Тренер: единая точка для текста, кнопок и рассылок.
 
-Команда, кнопка и свободная фраза попадают в один обработчик. Все числа считаются здесь
-и в чистых модулях; модель (если включена) только переписывает готовый черновик.
+Команда, кнопка и свободная фраза попадают в один обработчик. Короткие однозначные команды
+разбирают правила, остальной разговор ведёт модель (app/coach/talk.py), а если она недоступна,
+те же правила. Все записи и расчёты делаются здесь и в чистых модулях.
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Callable
@@ -21,7 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.coach import facts as F
 from app.coach import texts as T
 from app.coach import workouts as W
-from app.coach.decide import DayInputs, Decision, decide, fatigue_level
+from app.coach.base import Ctx, Replan, Reply
+from app.coach.base import btn as _btn
+from app.coach.base import glue as _glue
+from app.coach.decide import BONUS, OFF_DAY, DayInputs, Decision, decide, fatigue_level
+from app.coach.talk import PAST_WORKOUT_RE, Talk, food_words
 from app.dialog import parse as P
 from app.domain import clock
 from app.garmin.workout import describe_spec, takes_weight, workout_spec
@@ -50,64 +54,23 @@ WEEKDAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MENU = ("Сегодня", "Зал", "Питание", "Сон", "Прогресс", "Настройки")
 
 
-@dataclass
-class Reply:
-    text: str
-    buttons: list[list[tuple[str, str]]] = field(default_factory=list)
-    link: tuple[str, int | None, date] | None = None  # (entity, id, date) для привязки ответа
-    use_model: bool = False
-    facts: dict[str, Any] = field(default_factory=dict)
-    document: tuple[str, bytes] | None = None
-    extra: list["Reply"] = field(default_factory=list)
-
-
-def _btn(label: str, data: str) -> tuple[str, str]:
-    return (label, data[:64])
-
-
-@dataclass
-class Ctx:
-    s: AsyncSession
-    now: datetime
-    today: date
-    prefs: dict[str, Any]
-    profile: dict[str, Any]
-
-
-# Что бот умеет: модель видит этот список и не обещает другого.
-CAPABILITIES = [
-    "утренний опрос из пяти оценок и план дня",
-    "дневник: итог питания текстом, сон, вес, талия, прогулки, подходы в зале",
-    "разбор фото еды или экрана с итогом: описание и примерная оценка, без записи в дневник",
-    "остаток по калориям и белку, подсказка, что поесть",
-    "чтение данных Garmin (сон, шаги, HRV, пульс покоя, прошлые тренировки), если подключено",
-    "показать сегодняшнюю тренировку списком: фраза «покажи план»",
-    "недельный разбор, напоминания, пауза, экспорт и удаление данных",
-    "правка сегодняшней тренировки словами: «добавь бицепс», «по 4 подхода», «убери тягу», «тренировка на ноги»",
-]
 # Режим зала ↔ интенсивность шаблона
 GYM_MODES = {"normal": "gym", "light": "gym_light", "short": "gym_short"}
 INTENSITY = {mode: name for name, mode in GYM_MODES.items()}
-GARMIN_WRITE_CAPABILITY = ["занести в Garmin тренировку из facts.today_session: фраза «занеси тренировку в гармин», "
-                           "с предпросмотром и подтверждением"]
-PAST_WORKOUT_RE = re.compile(r"трениров|активност|заезд|пробежк|силов|garmin|гармин|интеграц", re.IGNORECASE)
 LAST_WORKOUT_RE = re.compile(r"(?:последн|прошл|предыдущ|крайн|недавн|вчерашн)\w*(?: \w+){0,2} (?:трениров|силов|заезд|пробежк|активност)",
                              re.IGNORECASE)
 KEEP_OPS = {"sets", "reps", "rest", "rir", "effort"}  # общие подходы, повторы, отдых и запас
-EXERCISE_WORDS = re.compile(r"жим|тяг[аиу]|присед|выпад|планк|сгибани|отжимани|подтягивани|разведени|ягодичн", re.IGNORECASE)
 NO_MEMORY_RE = re.compile(r"не\s+(записыва|запомина|сохраня|запиш|запомн|сохран)", re.IGNORECASE)
 
 
-def _glue(parts: list[str]) -> str:
-    """Короткие фразы — в строку, список — отдельным абзацем."""
-    out = ""
-    for x in parts:
-        if x:
-            out += (("\n\n" if "\n" in x or "\n" in out else " ") if out else "") + x
-    return out
+# «Прибавь 150 ккал» — это добавка, «пока 1450 и 95 белка» — итог за день
+ADD_FOOD_RE = re.compile(r"\b(?:добав\w*|прибав\w*|плюс|ещ[её]|перекус\w*)\b", re.IGNORECASE)
+TOTAL_FOOD_RE = re.compile(r"\b(?:пока|уже|итог|итого|всего|за день|за сегодня)\b", re.IGNORECASE)
+DONE_WORDS = {"done": "сделано", "partial": "сделано частично", "cancelled": "не вышло", "no_report": "без ответа"}
+SILENT_BUTTONS = ("sc", "survey", "del", "set")  # пошаговый опрос и настройки в историю разговора не пишем
 
 
-class Coach:
+class Coach(Talk):
     def __init__(
         self,
         provider_factory: Callable[[dict[str, Any]], Any] | None = None,
@@ -152,28 +115,32 @@ class Coach:
         wind = int(c.profile.get("wind_down_minutes") or 30)
         return bed, T.minus_minutes(bed, wind)
 
+    async def _remember(self, c: Ctx, reply: Reply) -> Reply:
+        """Любой ответ попадает в историю: иначе на «что отметил?» модели нечего ответить."""
+        if reply.text and not reply.remembered:
+            await repo.remember_turn(c.s, "coach", reply.text, c.today)
+            reply.remembered = True
+        return reply
+
     async def finalize(self, c: Ctx, reply: Reply) -> Reply:
         """Модель переписывает черновик, если включена и бюджет позволяет. Иначе — черновик.
         В историю диалога попадает тот текст, который реально уходит владельцу."""
-        if not reply.use_model or self.provider_factory is None or not c.prefs.get("model_enabled"):
-            await repo.remember_turn(c.s, "coach", reply.text, c.today)
-            return reply
+        if not reply.use_model or c.model_down or not self._can_talk(c):
+            return await self._remember(c, reply)
         try:
             provider = self.provider_factory(c.prefs)
-            history = [(t.role, t.text) for t in await repo.recent_turns(c.s, 6)]
             text = await provider.phrase(
                 instructions=str(c.profile.get("coach_instructions") or ""),
                 facts=reply.facts,
                 draft=reply.text,
-                history=history,
+                history=await self._history(c, 8),
             )
         except Exception:  # модель никогда не ломает ответ
             log.exception("model phrase failed")
             text = None
         if text:
             reply.text = text
-        await repo.remember_turn(c.s, "coach", reply.text, c.today)
-        return reply
+        return await self._remember(c, reply)
 
     # ------------------------------------------------------------------ план дня
 
@@ -184,7 +151,7 @@ class Coach:
 
         y = c.today - timedelta(days=1)
         rows = (await c.s.execute(select(ChatTurn).where(ChatTurn.local_date >= y)
-                                  .order_by(desc(ChatTurn.id)).limit(60))).scalars().all()
+                                  .order_by(desc(ChatTurn.id)).limit(100))).scalars().all()
         turns = [(t.role, t.text, (t.local_date - c.today).days) for t in reversed(rows)]
         told = E.yesterday_groups(turns)
         if any(role == "user" and day == 0 and E.denies_yesterday(text) for role, text, day in turns):
@@ -278,6 +245,8 @@ class Coach:
             kw["training_day"] = True
         inp = await self.day_inputs(c, **kw)
         dec = decide(inp)
+        if dec.mode == "gym" and not inp.minutes_available:
+            dec.minutes = self.default_minutes(c)
         if not own or dec.mode == "stop" or inp.gym_done or inp.skip_requested or inp.pain:
             note = "Есть дискомфорт, поэтому только лёгкий вариант." if inp.pain and level == "normal" else ""
             return dec, note if dec.mode.startswith("gym") else ""
@@ -290,17 +259,21 @@ class Coach:
         if want:
             note = (f"Сил сегодня немного ({why}): станет тяжело — сбавь веса."
                     if want == "normal" and strain in ("high", "moderate") and dec.reasons else "")
-            return Decision(GYM_MODES[want], dec.reasons, minutes=have or (30 if want == "short" else 60),
-                            intensity=want), note
+            return Decision(GYM_MODES[want], dec.reasons, intensity=want,
+                            minutes=have or {"short": 30, "light": 45}.get(want) or self.default_minutes(c)), note
         if not dec.mode.startswith("gym"):
-            what = "отдохнул" if dec.mode == "rest" else "ограничился прогулкой"
             return (Decision("gym_light", dec.reasons, minutes=have or 45, intensity="light"),
-                    f"Я бы сегодня {what}: {why}. Но решать тебе, поэтому вариант лёгкий.")
+                    f"Сил сегодня мало ({why}), поэтому вариант лёгкий. Нужен обычный — скажи «сделай обычную тренировку».")
         if dec.mode == "gym_light" and have:
             dec.minutes = have
-        if strain == "unknown" and go:
-            return dec, "Оценок сегодня нет, поэтому вариант лёгкий. Нужен обычный — напиши «сделай обычную тренировку»."
         return dec, ""
+
+    @staticmethod
+    def default_minutes(c: Ctx) -> int:
+        """Сколько обычно есть на зал, если сегодня человек этого не говорил."""
+        v = c.profile.get("available_minutes")
+        v = v[0] if isinstance(v, list) and v else v
+        return int(v) if isinstance(v, (int, float)) and 10 <= v <= 300 else 60
 
     async def _plan_agreed(self, c: Ctx, plan: DailyPlan) -> bool:
         """Владелец уже согласился с этим планом — молча его не меняем."""
@@ -323,8 +296,8 @@ class Coach:
             )).scalars():
                 sess.status = "cancelled"
                 sess.report = "план изменён"
-        if kind is None:
-            return
+        if kind is None or (BONUS in (plan.payload.get("reasons") or []) and not plan.payload.get("by_user")):
+            return  # зал вне графика — предложение, пропуск не считаем
         already = (await c.s.execute(
             select(Commitment.id).where(Commitment.due_date == c.today, Commitment.kind == kind,
                                         Commitment.status.in_(("done", "partial"))).limit(1)
@@ -375,10 +348,25 @@ class Coach:
             pain=bool(flags.get("pain")),
             skip_requested=bool(flags.get("skip")),
             severe_symptom=bool(flags.get("severe")),
+            trained_yesterday=await self._trained_yesterday(c),
             **{k: cur.scores.get(k) for k in F.SCORE_FIELDS},
         )
         kw.update(over)
         return DayInputs(**kw)
+
+    async def _trained_yesterday(self, c: Ctx) -> bool:
+        """Вчерашняя силовая: из дневника, договорённостей, Garmin или рассказа в чате."""
+        y = c.today - timedelta(days=1)
+        for q in (
+            select(TrainingSession.id).where(TrainingSession.local_date == y, TrainingSession.status == "done"),
+            select(Commitment.id).where(Commitment.due_date == y, Commitment.kind == "gym",
+                                        Commitment.status.in_(("done", "partial"))),
+            select(GarminActivity.garmin_id).where(GarminActivity.local_date == y,
+                                                   GarminActivity.activity_type == "strength_training"),
+        ):
+            if (await c.s.execute(q.limit(1))).first() is not None:
+                return True
+        return bool(await self.recent_groups(c))
 
     async def _gym_done_today(self, c: Ctx) -> bool:
         row = (
@@ -394,21 +382,28 @@ class Coach:
         p = plan.payload
         tt = self.training_time(c)
         m = p.get("minutes") or 15
+        reasons = p.get("reasons") or []
         if plan.mode == "stop":
             return T.SEVERE
         if plan.mode == "rest":
-            if "тренировка уже сделана" in (p.get("reasons") or []):
+            if "тренировка уже сделана" in reasons:
                 return "Тренировка сегодня уже сделана — дальше отдых и восстановление."
-            return "Сегодня отдых. Пропуск не компенсируем — завтра по обычному плану."
+            if OFF_DAY in reasons:
+                return "Сегодня без зала: по графику отдых, и сил мало."
+            if p.get("tentative"):
+                return "Сил почти нет, поэтому пока отдых. Станет лучше — жми «Иду в зал»."
+            return "Сегодня отдых. Завтра по обычному плану."
         if plan.mode == "walk":
-            if p.get("tentative") and self.training_day(c):
-                return f"Если к вечеру так же, оставь {m} минут на спокойную прогулку, зал перенесём."
-            return f"Если останутся силы — спокойная прогулка {m} минут. Можно и просто отдохнуть."
-        if p.get("tentative"):
-            if (p.get("reasons") or []) and p["reasons"] != ["нет сегодняшней оценки"]:
-                return (f"Пока планируем лёгкий зал в {tt}, но сил немного — решим ближе к вечеру: "
-                        "напиши, как будут силы.")
-            return f"Пока планируем лёгкий зал в {tt}."
+            if "зал отменён" in reasons:
+                return f"Вместо зала можно прогуляться {m} минут."
+            if OFF_DAY in reasons:
+                return f"По графику сегодня без зала: прогулка {m} минут. Хочешь потренироваться — жми «Иду в зал»."
+            if p.get("tentative"):
+                return f"Сна совсем мало, поэтому пока прогулка {m} минут. Станет лучше — жми «Иду в зал»."
+            return f"План: прогулка {m} минут."
+        if BONUS in reasons and not p.get("by_user"):
+            return (f"По графику сегодня без зала, но сил много, а вчерашней тренировки я не вижу. "
+                    f"Предлагаю зал в {tt}. Решил идти — жми «Иду в зал», дам подходы.")
         title = T.MODE_TITLES.get(plan.mode, "зал") + (" с твоими правками" if p.get("edits") else "")
         mins = p.get("minutes") or p.get("minutes_available")
         tail = f", {mins} минут" if mins else ""
@@ -416,10 +411,13 @@ class Coach:
 
     def plan_buttons(self, c: Ctx, plan: DailyPlan) -> list[list[tuple[str, str]]]:
         if plan.mode == "walk":
-            return [[_btn("Беру прогулку", f"plan:accept:{plan.id}"), _btn("Сегодня отдыхаю", "plan:set:rest")],
-                    [_btn("Изменить план", "plan:change")]]
+            return [[_btn("Иду в зал", "gym:go"), _btn("Беру прогулку", f"plan:accept:{plan.id}")],
+                    [_btn("Сегодня отдыхаю", "plan:set:rest"), _btn("Изменить план", "plan:change")]]
         if plan.mode == "rest":
-            return [[_btn("Принято", f"plan:accept:{plan.id}"), _btn("Изменить план", "plan:change")]]
+            if "тренировка уже сделана" in (plan.payload.get("reasons") or []):
+                return []
+            return [[_btn("Иду в зал", "gym:go"), _btn("Отдыхаю", f"plan:accept:{plan.id}")],
+                    [_btn("Изменить план", "plan:change")]]
         if plan.mode.startswith("gym"):
             return [[_btn("Иду в зал", "gym:go"), _btn("Изменить план", "plan:change")]] + self._garmin_rows(c)
         return []
@@ -474,10 +472,12 @@ class Coach:
         fu_buttons: list[tuple[str, str]] = []
         if prev is not None and (prev.status == "agreed" or (prev.status == "proposed" and prev.kind == "gym")):
             what = {"walk": "прогулка", "gym": "зал"}.get(prev.kind, prev.text)
-            lines.append(f"Вчера по плану была {what}. Удалось?")
+            was = "был" if prev.kind == "gym" else "была"
+            lines.append(f"Вчера по плану {was} {what}. Удалось?")
             prev.asked_at = c.now
-            fu_buttons = [_btn("Да", f"fu:done:{prev.id}"), _btn("Частично", f"fu:partial:{prev.id}"),
-                          _btn("Нет", f"fu:no:{prev.id}")]
+            title = {"walk": "Прогулка", "gym": "Зал"}.get(prev.kind)
+            fu_buttons = [_btn(f"{title} {was}" if title else "Сделано", f"fu:done:{prev.id}"),
+                          _btn("Частично", f"fu:partial:{prev.id}"), _btn("Не вышло", f"fu:no:{prev.id}")]
 
         # Сон и Garmin
         fresh = await F.garmin_freshness(s, c.today, bool(c.prefs.get("garmin_enabled")))
@@ -520,7 +520,10 @@ class Coach:
                       link=("survey", None, c.today), use_model=True,
                       facts={"date": c.today.isoformat(), "plan": plan.mode, "profile_name": name})
         reply.extra = extra
-        return await self.finalize(c, reply)
+        reply = await self.finalize(c, reply)
+        if c.today.weekday() == 6:
+            await repo.remember_turn(s, "coach", extra[0].text, c.today)  # о недельном разборе могут спросить
+        return reply
 
     async def _close_stale_commitments(self, c: Ctx) -> None:
         """Договорённости старше вчера без отчёта получают статус no_report."""
@@ -562,23 +565,40 @@ class Coach:
     # ------------------------------------------------------------------ входящий текст
 
     async def handle_text(
-        self, s: AsyncSession, text: str, now: datetime | None = None, reply_to: int | None = None
+        self, s: AsyncSession, text: str, now: datetime | None = None, reply_to: int | None = None, reply_text: str = ""
     ) -> Reply:
         c = await self.ctx(s, now)
         text = (text or "").strip()
         await repo.remember_turn(s, "user", text, c.today)
+        return await self._remember(c, await self._route_text(c, text, reply_to, reply_text))
+
+    async def _route_text(self, c: Ctx, text: str, reply_to: int | None, reply_text: str) -> Reply:
         if text in MENU:
             return await self.menu(c, text)
         if text.startswith("/"):
             return await self.command(c, text)
-
         intents = P.detect_intents(text)
         if "severe_symptom" in intents:
             await self.set_day_flags(c, severe=True)
             await self.save_plan(c, Decision("stop", ["сообщение о резком ухудшении"]), "самочувствие")
-            await repo.clear_state(s, "survey")
+            await repo.clear_state(c.s, "survey")
             return await self.finalize(c, Reply(T.SEVERE))
+        clarify = await repo.get_state(c.s, "clarify", c.now)
+        if clarify and len(text.split()) <= 4 and (r := await self._answer_clarify(c, clarify, text)):
+            return r
+        if self._can_talk(c):
+            link = await repo.get_link(c.s, reply_to) if reply_to else None
+            survey = bool(await repo.get_state(c.s, "survey", c.now)) or (link is not None and link.entity == "survey")
+            if not await self._plain_command(c, text, intents, survey):
+                answer, c.limit_reached = await self._talk(c, text, reply_text)
+                if answer is not None:
+                    return answer
+                c.model_down = True
+        return await self._by_rules(c, text, intents, reply_to)
 
+    async def _by_rules(self, c: Ctx, text: str, intents: list[str], reply_to: int | None = None) -> Reply:
+        """Разбор без модели: короткие команды и запасной путь, когда модель недоступна."""
+        s = c.s
         target = c.today
         link = None
         if reply_to:
@@ -595,9 +615,6 @@ class Coach:
         survey = await repo.get_state(s, "survey", c.now)
         if reply_to and link is not None and link.entity == "survey" and survey is None:
             survey = {"date": target.isoformat(), "via_reply": True}
-        clarify = await repo.get_state(s, "clarify", c.now)
-        if clarify and (r := await self._answer_clarify(c, clarify, text)):
-            return r
 
         acks: list[str] = []
         replan = False
@@ -639,7 +656,7 @@ class Coach:
         # 3) Питание
         food = P.parse_food_total(text)
         if food is not None:
-            after.append(await self._save_food_total(c, target, food))
+            after.append(await self._save_food_total(c, target, food, text))
             handled = True
 
         # 4) Измерения
@@ -690,6 +707,9 @@ class Coach:
             await self.set_day_flags(c, skip=True)
             replan, replan_reason, handled = True, replan_reason or "зал отменён", True
         go = "gym_go" in intents or editing
+        if minutes is not None and not acks and not over and "gym_skip" not in intents:
+            today_plan = await F.current_plan(s, c.today)  # зал уже решён — сразу показываем тренировку под новое время
+            go = go or (today_plan is not None and today_plan.mode.startswith("gym") and bool(today_plan.payload.get("by_user")))
         if "workout_make" in intents:
             if rel > 0:
                 after.append("Тренировку собираю в тот же день, по утренним оценкам. Напиши тогда «составь тренировку».")
@@ -739,45 +759,14 @@ class Coach:
         if done and not go:
             replan = False
         if replan or go:
-            prev = await F.current_plan(s, c.today)
-            old = prev.payload if prev is not None and prev.mode.startswith("gym") else {}
-            recent = await self.recent_groups(c)
-            fresh_load = recent != set(old.get("recent") or [])
-            kinds = {o["op"] for o in edit.ops}
-            fresh = "reset" in kinds or (making and "other" not in kinds)
-            note = ""
-            if (old and go and not replan and not fresh and edit.level is None and not fresh_load
-                    and (editing or old.get("by_user")) and not await self._gym_done_today(c)):
-                plan, changed = prev, False  # зал уже решён — правим его, а не решаем заново
-            else:
-                # Вечером «сил нет» важнее утреннего решения идти в зал
-                sticky = replan_reason not in ("вечернее уточнение", "нет сил")
-                dec, note = await self._decide(c, prev, go=go, level=edit.level, sticky=sticky, minutes=minutes, over=over)
-                changed = prev is None or prev.mode != dec.mode or (prev.payload.get("minutes") != dec.minutes) \
-                    or bool(prev.payload.get("tentative")) != dec.tentative or minutes is not None or fresh \
-                    or (dec.mode.startswith("gym") and fresh_load)
-                plan = await self.save_plan(
-                    c, dec, replan_reason or ("правка владельца" if editing else "уточнение"), minutes, by_user=go,
-                    picked=GYM_MODES.get(edit.level or ""), fresh=fresh,
-                    keep_load=making and "reset" not in kinds and edit.level is None) if changed else prev
-            load = E.recent_line(recent, (plan.payload.get("session") or {}).get("exercises", [])) \
-                if changed and recent else ""
-            if go and plan.mode.startswith("gym"):
-                if editing:
-                    created = (making and fresh) or (not old and "focus" in kinds)
-                    sess_reply = await self._edit_session(c, plan, [o for o in edit.ops if o["op"] != "reset"],
-                                                          unclear=edit.unclear, note=note, show=changed, created=created)
-                else:
-                    sess_reply = await self._start_session_plan(c, plan)
-                    back = "Вернул исходный вариант." if "reset" in kinds and not making else ""
-                    sess_reply.text = _glue([back, note, load, sess_reply.text])
-                after.append(sess_reply.text)
-                buttons = sess_reply.buttons + buttons
+            r = await self._replan(c, reason=replan_reason if replan else "", go=go, edit=edit, making=making,
+                                   minutes=minutes, over=over)
+            if go and r.plan.mode.startswith("gym"):
+                after.append(r.text)
+                buttons = r.buttons + buttons
             elif go:
-                plan_line = self.plan_text(c, plan)
-                if plan.mode in ("walk", "rest") and dec.reasons and not await self._gym_done_today(c):
-                    plan_line = "Сегодня зал не советую: " + ", ".join(dec.reasons) + ". " + plan_line
-                buttons = self.plan_buttons(c, plan) + buttons
+                plan_line = r.text
+                buttons = r.buttons + buttons
             else:
                 cur = await F.current_checkin(s, c.today)
                 state = []
@@ -786,14 +775,15 @@ class Coach:
                 if cur.scores.get("work_stress", 0) >= 7:
                     state.append(f"стресс {cur.scores['work_stress']}/10")
                 if over.get("skip_requested"):
-                    plan_line = "Понял, зал сегодня отменяю. Пропуск не компенсируем. "
-                elif state and not note and replan_reason in ("оценки", "вечернее уточнение"):
+                    plan_line = "Понял, зал сегодня отменяю. "
+                elif state and not r.note and replan_reason in ("оценки", "вечернее уточнение"):
                     plan_line = "Сегодня " + ", ".join(state) + ". "
+                prev, plan = r.prev, r.plan
                 if prev is not None and plan is not prev and prev.mode != plan.mode and not over.get("skip_requested"):
                     plan_line += (f"План меняю: было «{T.MODE_TITLES.get(prev.mode, prev.mode)}», "
                                   f"теперь «{T.MODE_TITLES.get(plan.mode, plan.mode)}». ")
                 if plan.mode.startswith("gym"):
-                    plan_line += "".join(x + " " for x in (note, load if fresh_load else "") if x)
+                    plan_line += "".join(x + " " for x in (r.note, r.load) if x)
                 plan_line += self.plan_text(c, plan)
                 if replan_reason == "оценки":
                     plan_line += " " + self.nutrition_line(c) + " " + self.sleep_line(c)
@@ -814,6 +804,53 @@ class Coach:
                      facts={"date": c.today.isoformat()})
         )
 
+    async def _replan(self, c: Ctx, *, reason: str = "", go: bool = False, edit: E.Parsed | None = None, making: bool = False,
+                      minutes: int | None = None, over: dict[str, Any] | None = None) -> Replan:
+        """Пересчитать день. go — владелец хочет в зал: в ответе сразу тренировка с его правками."""
+        edit = edit or E.Parsed()
+        editing = bool(edit.ops or edit.unclear)
+        prev = await F.current_plan(c.s, c.today)
+        old = prev.payload if prev is not None and prev.mode.startswith("gym") else {}
+        recent = await self.recent_groups(c)
+        fresh_load = recent != set(old.get("recent") or [])
+        kinds = {o["op"] for o in edit.ops}
+        fresh = "reset" in kinds or (making and "other" not in kinds)
+        note = ""
+        if (old and go and not reason and not fresh and edit.level is None and not fresh_load
+                and (editing or old.get("by_user")) and not await self._gym_done_today(c)):
+            plan, changed = prev, False  # зал уже решён — правим его, а не решаем заново
+        else:
+            # Вечером «сил нет» важнее утреннего решения идти в зал
+            sticky = reason not in ("вечернее уточнение", "нет сил")
+            dec, note = await self._decide(c, prev, go=go, level=edit.level, sticky=sticky, minutes=minutes, over=over)
+            changed = prev is None or prev.mode != dec.mode or (prev.payload.get("minutes") != dec.minutes) \
+                or bool(prev.payload.get("tentative")) != dec.tentative or minutes is not None or fresh \
+                or (go and not old.get("by_user")) or (dec.mode.startswith("gym") and fresh_load)
+            plan = await self.save_plan(
+                c, dec, reason or ("правка владельца" if editing else "уточнение"), minutes, by_user=go,
+                picked=GYM_MODES.get(edit.level or ""), fresh=fresh,
+                keep_load=making and "reset" not in kinds and edit.level is None) if changed else prev
+        load = E.recent_line(recent, (plan.payload.get("session") or {}).get("exercises", [])) if changed and recent else ""
+        out = Replan(plan, prev, note, load if fresh_load else "")
+        if not go:
+            return out
+        if not plan.mode.startswith("gym"):
+            out.text, out.buttons = self.plan_text(c, plan), self.plan_buttons(c, plan)
+            why = plan.payload.get("reasons") or []
+            if plan.mode in ("walk", "rest") and why and not await self._gym_done_today(c):
+                out.text = "Сегодня зал не советую: " + ", ".join(why) + ". " + out.text
+            return out
+        if editing:
+            created = (making and fresh) or (not old and "focus" in kinds)
+            r = await self._edit_session(c, plan, [o for o in edit.ops if o["op"] != "reset"],
+                                         unclear=edit.unclear, note=note, show=changed, created=created)
+        else:
+            r = await self._start_session_plan(c, plan)
+            back = "Вернул исходный вариант." if "reset" in kinds and not making else ""
+            r.text = _glue([back, note, load, r.text])
+        out.text, out.buttons = r.text, r.buttons
+        return out
+
     async def _simple_intent(self, c: Ctx, intent: str, text: str) -> Reply | str | None:
         if intent == "food_question":
             return await self.food_answer(c)
@@ -826,11 +863,7 @@ class Coach:
             if t is None:
                 return "Во сколько встаёшь? Напиши, например, «завтра встаю в 7»."
             day = c.today + timedelta(days=max(P.parse_relative_day(text), 0) or 1)
-            await repo.set_pref(c.s, "wake_override", {"date": day.isoformat(), "time": T.hhmm(t)})
-            c.prefs["wake_override"] = {"date": day.isoformat(), "time": T.hhmm(t)}
-            bed, wind = self.bedtime(c, day - timedelta(days=1))
-            return (f"Подъём {clock.human_date(day, c.today)} в {T.hhmm(t)} — разово. "
-                    f"Тогда в {T.hhmm(wind)} заканчивай дела, в {T.hhmm(bed)} отбой.")
+            return await self._set_wake(c, day, t)
         if intent == "pause":
             until = self._pause_until(c, text)
             await repo.set_pref(c.s, "pause_until", until.isoformat())
@@ -855,7 +888,7 @@ class Coach:
             if c.now.hour < 15 and "заря" not in text.lower() and c.prefs.get("garmin_enabled") and self.garmin_sync:
                 return await self.sync_now(c)  # утреннее «синхронизировал» — про сон, а не про вечернюю зарядку
             await repo.set_pref(c.s, "charged_on", c.today.isoformat())
-            return "Отлично, зарядку и синхронизацию отметил."
+            return "Отметил: часы и телефон заряжены, Garmin синхронизирован. Сегодня больше не напомню."
         if intent == "garmin_save":
             return await self.garmin_plan(c)
         if intent == "help":
@@ -865,6 +898,15 @@ class Coach:
         if intent == "greeting":
             return await self.today_summary(c)
         return None
+
+    async def _set_wake(self, c: Ctx, day: date, t: time) -> str:
+        value = {"date": day.isoformat(), "time": T.hhmm(t)}
+        await repo.set_pref(c.s, "wake_override", value)
+        c.prefs["wake_override"] = value
+        bed, wind = self.bedtime(c, day - timedelta(days=1))
+        when = "завтра" if day == c.today + timedelta(days=1) else clock.human_date(day, c.today)
+        return (f"Подъём {when} в {T.hhmm(t)} — разово. "
+                f"Тогда в {T.hhmm(wind)} заканчивай дела, в {T.hhmm(bed)} отбой.")
 
     def _pause_until(self, c: Ctx, text: str) -> date:
         low = text.lower()
@@ -936,21 +978,49 @@ class Coach:
         when = "за вчера" if w.day_offset == -1 else ("сегодня" if w.day_offset == 0 else f"за {clock.human_date(d, c.today)}")
         return f"Прогулку {when} отметил."
 
-    async def _save_food_total(self, c: Ctx, d: date, food: Any) -> str:
-        await c.s.execute(
-            update(FoodSnapshot).where(FoodSnapshot.local_date == d, FoodSnapshot.superseded.is_(False))
-            .values(superseded=True)
-        )
-        c.s.add(FoodSnapshot(local_date=d, as_of=c.now, kcal=food.kcal, protein_g=food.protein_g,
+    async def _save_food_total(self, c: Ctx, d: date, food: Any, text: str = "") -> str:
+        """Числа о еде без модели: обычно это итог за день, но «прибавь» и число меньше уже записанного — добавка."""
+        eaten = (await self._day_total(c, d)).eaten
+        smaller = food.kcal is not None and eaten.kcal is not None and food.kcal < eaten.kcal
+        adding = ADD_FOOD_RE.search(text) is not None
+        if not TOTAL_FOOD_RE.search(text) and (adding or smaller):
+            line = f"{await self._add_food(c, d, '', food.kcal, food.protein_g, approx=False)} {await self._day_line(c, d)}"
+            return line if adding else (f"{line} Прибавил, потому что раньше было больше. Если это итог за весь день, "
+                                        f"напиши «итого {food_words(food.kcal, food.protein_g)}».")
+        await self._replace_food_total(c, d, food)
+        if d != c.today:
+            return f"Записал итог за {clock.human_date(d, c.today)}: {food_words(food.kcal, food.protein_g)}."
+        eaten = (await self._day_total(c, d)).eaten
+        return f"Записал итог на {T.hhmm(c.now.time())}. " + N.describe_remaining(self.target_macros(c), eaten)
+
+    async def _replace_food_total(self, c: Ctx, d: date, food: Any) -> None:
+        """Новый итог заменяет прежний и включает всё, что записано раньше. Не названное (только белок) сохраняем."""
+        eaten = (await self._day_total(c, d)).eaten
+        await c.s.execute(update(FoodSnapshot).where(FoodSnapshot.local_date == d, FoodSnapshot.superseded.is_(False))
+                          .values(superseded=True))
+        await c.s.execute(update(FoodEntry).where(FoodEntry.local_date == d, FoodEntry.deleted.is_(False))
+                          .values(included_in_snapshot=True))
+        c.s.add(FoodSnapshot(local_date=d, as_of=c.now, kcal=food.kcal if food.kcal is not None else eaten.kcal,
+                             protein_g=food.protein_g if food.protein_g is not None else eaten.protein_g,
                              fat_g=food.fat_g, carbs_g=food.carbs_g, source="text"))
         await c.s.flush()
-        total = await self._day_total(c, d)
-        rem = N.remaining(self.target_macros(c), total.eaten)
-        line = f"Записал итог на {T.hhmm(c.now.time())}. " + N.describe_remaining(self.target_macros(c), total.eaten)
-        if total.unresolved_entry_ids:
-            line += " Блюда, записанные позже, вошли в этот итог?"
-        _ = rem
-        return line
+
+    async def _add_food(self, c: Ctx, d: date, name: str, kcal: Decimal | None, protein: Decimal | None, *,
+                        approx: bool) -> str:
+        name = " ".join(name.split())[:120]
+        c.s.add(FoodEntry(local_date=d, name=name, kcal=kcal, protein_g=protein, included_in_snapshot=False,
+                          accuracy="estimate" if approx else "exact", eaten_at=c.now if d == c.today else None))
+        await c.s.flush()
+        when = "" if d == c.today else f" за {clock.human_date(d, c.today)}"
+        return f"Записал{when}: " + (f"{name} — " if name else "") + food_words(kcal, protein, approx) + "."
+
+    async def _day_line(self, c: Ctx, d: date) -> str:
+        """Сколько набралось за день и что осталось."""
+        eaten = (await self._day_total(c, d)).eaten
+        if eaten.kcal is None and eaten.protein_g is None:
+            return f"За {clock.human_date(d, c.today)} по еде больше ничего не записано."
+        line = f"Всего за {clock.human_date(d, c.today)}: {food_words(eaten.kcal, eaten.protein_g)}."
+        return line + (" " + N.describe_remaining(self.target_macros(c), eaten) if d == c.today else "")
 
     async def _day_total(self, c: Ctx, d: date) -> N.DayTotal:
         snaps, entries = await F.food_today(c.s, d)
@@ -1016,6 +1086,8 @@ class Coach:
 
     async def _start_session_plan(self, c: Ctx, plan: DailyPlan) -> Reply:
         sp = plan.payload.get("session") or {}
+        if not plan.payload.get("by_user"):
+            plan.payload = {**plan.payload, "by_user": True}  # раз открыл тренировку, решение за владельцем
         sess = await F.active_session(c.s, c.today)
         if sess is None:
             sess = TrainingSession(local_date=c.today, plan_id=plan.id, status="planned",
@@ -1025,9 +1097,11 @@ class Coach:
             sess.planned = sp
             sess.plan_id = plan.id
         await c.s.flush()
-        for cm in await F.open_commitments(c.s, c.today):
-            if cm.kind == "gym":
-                cm.status = "agreed"
+        gym = [x for x in await F.open_commitments(c.s, c.today) if x.kind == "gym"]
+        for cm in gym:
+            cm.status = "agreed"
+        if not gym and not await self._gym_done_today(c):  # зал вне графика: теперь это договорённость
+            c.s.add(Commitment(due_date=c.today, kind="gym", text=self._commitment_text(c, plan), status="agreed", plan_id=plan.id))
         text = self._render_planned(sp)
         weights = []
         for key in sp.get("exercises", []):
@@ -1038,9 +1112,9 @@ class Coach:
             if w is not None:
                 weights.append(f"{ex.name} — {T.num(w)} кг")
         if weights:
-            text += " Последний подтверждённый рабочий вес: " + "; ".join(weights) + "."
+            text += "\nПоследний подтверждённый рабочий вес: " + "; ".join(weights) + "."
         else:
-            text += " Вес подбирай по усилию."
+            text += "\nВес подбирай по усилию."
         buttons = [[_btn("Начал", "gym:start"), _btn("Заменить упражнение", "gym:swap"), _btn("Закончить", "gym:finish")]]
         buttons += self._garmin_rows(c)
         return Reply(text, buttons, link=("session", sess.id, c.today))
@@ -1058,10 +1132,7 @@ class Coach:
             more, missing = await self._ops_by_model(c, unclear, base)
             ops = ops + more
         out = E.apply_ops(base, ops, lim)
-        no_scores = "physical" not in (await F.current_checkin(c.s, c.today)).scores
-        doubt = E.doubt(base, out.session, lim, plan.payload.get("minutes_available"), no_scores)
-        if no_scores and note.startswith("Оценок"):
-            note = ""  # то же самое скажет doubt, если нагрузка выросла
+        doubt = E.doubt(base, out.session, lim, plan.payload.get("minutes_available") or plan.payload.get("minutes"))
         if note and "колено" not in doubt:
             doubt = ""  # одного сомнения достаточно
         what = E.focus_line(ops, out.session) if created else E.describe_change(base, out.session)
@@ -1110,7 +1181,7 @@ class Coach:
             exercises=exercises,
             rx=TR.Prescription(int(sp.get("sets", 2)), str(sp.get("reps", "8–10")), int(sp.get("rest_s", 90)),
                                int(sp.get("rir", 3))),
-            stop_rule=sp.get("stop_rule", "Если разминка утомляет, на сегодня хватит."),
+            stop_rule=sp.get("stop_rule", ""),
             notes=list(sp.get("notes", [])),
         )
         return TR.render_session(plan, sp.get("per"))
@@ -1296,50 +1367,19 @@ class Coach:
         return Reply(text, use_model=True)
 
     async def fallback(self, c: Ctx, text: str) -> Reply:
-        """Свободная реплика: отвечает модель, если включена; иначе подсказка по командам.
-        Черновик здесь — задание модели, поэтому в историю он не попадает (только ответ)."""
-        if PAST_WORKOUT_RE.search(text) and self.garmin_ready(c.prefs):
-            await self._garmin_refresh(force=False)  # тренировка могла закончиться только что
-        past = await W.history(c.s, c.today)
-        exhausted = False
-        if c.prefs.get("model_enabled") and self.provider_factory is not None:
-            answer: str | None = None
-            sess = await F.active_session(c.s, c.today)
-            try:
-                provider = self.provider_factory(c.prefs)
-                history = [(t.role, t.text) for t in await repo.recent_turns(c.s, 6)]
-                plan = await F.current_plan(c.s, c.today)
-                answer = await provider.phrase(
-                    instructions=str(c.profile.get("coach_instructions") or ""),
-                    answer=True,
-                    facts={"question": text, "past_workouts": past, "today_state": await self.day_facts(c), "today_plan": self.plan_text(c, plan) if plan else None,
-                           "today_session": self._render_planned(sess.planned) if sess and sess.planned else None,
-                           "capabilities": CAPABILITIES + (GARMIN_WRITE_CAPABILITY if self.garmin_can_write(c) else []), "profile": {k: c.profile.get(k) for k in (
-                        "kcal_target", "protein_g_target", "goal", "training_days", "training_time", "restrictions")}},
-                    draft=("Ответь коротко на вопрос пользователя как тренер, опираясь только на факты. "
-                           "Прошлые тренировки лежат в past_workouts, самочувствие и сон — в today_state. "
-                           "Если для ответа не хватает данных, скажи, чего не хватает. "
-                           "Сам тренировку не составляй и упражнения списком не предлагай: это делает команда "
-                           "«составь тренировку», а меняют её фразы вроде «добавь бицепс», «по 4 подхода», «убери тягу» — "
-                           "подскажи подходящую. Не говори, что что-то записал, запланировал или сохранил."),
-                    history=history,
-                )
-                exhausted = answer is None and getattr(provider, "exhausted", False) is True
-            except Exception:  # модель никогда не ломает ответ
-                log.exception("model fallback failed")
-            if answer:
-                buttons: list[list[tuple[str, str]]] = []
-                if sess is None and len({w.lower() for w in EXERCISE_WORDS.findall(answer)}) >= 2:
-                    # модель всё-таки расписала упражнения: честно говорим, что плана за этим нет
-                    answer += "\n\nЭто совет текстом, в план он не записан. Настоящую тренировку составлю по кнопке."
-                    buttons = [[_btn("Составить тренировку", "gym:go")]]
-                await repo.remember_turn(c.s, "coach", answer, c.today)
-                return Reply(answer, buttons)
+        """Правила не поняли реплику: последняя попытка — модель, иначе подсказка по командам."""
+        if self._can_talk(c) and not c.model_down:
+            answer, c.limit_reached = await self._talk(c, text)
+            if answer is not None:
+                return answer
+        elif PAST_WORKOUT_RE.search(text) and self.garmin_ready(c.prefs) and not c.model_down:
+            await self._garmin_refresh(force=False)
         if LAST_WORKOUT_RE.search(text):
-            return await self.finalize(c, Reply(W.answer(past)))
-        if exhausted:
-            return await self.finalize(c, Reply(T.MODEL_LIMIT))
-        return Reply("Не уверен, что понял. " + T.NO_MODEL_MODE + "\n\n" + T.HELP)
+            return Reply(W.answer(await W.history(c.s, c.today)))
+        if c.limit_reached:
+            return Reply(T.MODEL_LIMIT)
+        # справку в историю не пишем: в разговоре она только мешает
+        return Reply("Не уверен, что понял. " + T.NO_MODEL_MODE + "\n\n" + T.HELP, remembered=True)
 
     async def photo(self, s: AsyncSession, image: bytes, caption: str = "", mime: str = "image/jpeg",
                     now: datetime | None = None) -> Reply:
@@ -1363,11 +1403,12 @@ class Coach:
             answer = await provider.describe_photo(
                 instructions=str(c.profile.get("coach_instructions") or ""),
                 image=image, mime=mime, caption=caption, facts=facts,
+                history=(await self._history(c, 10))[:-1] if keep else [],  # последняя реплика — сама подпись
             )
         except Exception:  # модель никогда не ломает ответ
             log.exception("model photo failed")
         if not answer:
-            return Reply(T.PHOTO_FAILED)
+            return await self._remember(c, Reply(T.PHOTO_FAILED)) if keep else Reply(T.PHOTO_FAILED)
         if keep:
             await repo.remember_turn(s, "coach", answer, c.today)
         return Reply(answer)
@@ -1378,16 +1419,7 @@ class Coach:
         if item == "Сегодня":
             r = await self.today_summary(c)
         elif item == "Зал":
-            plan = await F.current_plan(c.s, c.today)
-            sess = await F.active_session(c.s, c.today)
-            if sess and sess.planned:
-                r = Reply(self._render_planned(sess.planned),
-                          [[_btn("Начал", "gym:start"), _btn("Заменить упражнение", "gym:swap"), _btn("Закончить", "gym:finish")]]
-                          + self._garmin_rows(c))
-            elif plan:
-                r = Reply(self.plan_text(c, plan), self.plan_buttons(c, plan))
-            else:
-                r = Reply("Плана на сегодня ещё нет. Дай утренние оценки или напиши «иду в зал, есть 40 минут».")
+            r = await self.gym_menu(c)
         elif item == "Питание":
             r = await self.food_answer(c)
             r.use_model = False
@@ -1399,6 +1431,26 @@ class Coach:
         else:
             r = await self.settings_view(c)
         return await self.finalize(c, r)
+
+    async def gym_menu(self, c: Ctx) -> Reply:
+        """Кнопка «Зал» всегда открывает тренировку, даже если по графику его сегодня нет."""
+        sess = await F.active_session(c.s, c.today)
+        if sess is not None and (sess.planned or {}).get("exercises"):
+            return Reply(self._render_planned(sess.planned),
+                         [[_btn("Начал", "gym:start"), _btn("Заменить упражнение", "gym:swap"), _btn("Закончить", "gym:finish")]]
+                         + self._garmin_rows(c))
+        plan = await F.current_plan(c.s, c.today)
+        flags = await self.day_flags(c)
+        if plan is not None and (flags.get("skip") or flags.get("severe") or await self._gym_done_today(c)):
+            return Reply(self.plan_text(c, plan), self.plan_buttons(c, plan))
+        off = not self.training_day(c) and not (plan is not None and plan.payload.get("by_user"))
+        r = await self._replan(c, go=True)
+        if off and r.plan.mode.startswith("gym"):
+            for cm in await F.open_commitments(c.s, c.today):
+                if cm.kind == "gym":  # открыть тренировку — ещё не обещание: завтра про неё не спрашиваем
+                    cm.status, cm.report = "cancelled", "вне графика, только открыл"
+            r.text = "По графику сегодня без зала, но вот тренировка, если пойдёшь.\n\n" + r.text
+        return Reply(r.text, r.buttons)
 
     async def today_summary(self, c: Ctx) -> Reply:
         cur = await F.current_checkin(c.s, c.today)
@@ -1577,7 +1629,7 @@ class Coach:
         lines += [
             "",
             "Как я обращаюсь с данными: всё хранится в базе бота на твоём сервере. Модели (если включена) "
-            "передаю только короткую сводку — без токенов, GPS-треков и полного журнала. Фото после разбора "
+            "передаю последние сообщения чата и короткую сводку — без токенов, GPS-треков и полного журнала. Фото после разбора "
             "не храню. В любой момент: «экспорт» — выгрузка, «удали мои данные» — удаление журнала.",
             "",
             "Поправить параметры можно текстом: «цель 2500 ккал», «белок 160», «подъём 8:30», «зал в 20:00».",
@@ -1619,7 +1671,8 @@ class Coach:
         cands: list[tuple[datetime, str, int, str]] = []
         for model, entity, describe in (
             (Measurement, "meas", lambda m: f"{'вес' if m.kind == 'weight' else 'талия'} {T.num(m.value)}"),
-            (FoodSnapshot, "food", lambda f: f"итог еды {T.num(f.kcal)} ккал / {T.num(f.protein_g)} г белка"),
+            (FoodSnapshot, "food", lambda f: "итог по еде " + food_words(f.kcal, f.protein_g)),
+            (FoodEntry, "eat", lambda f: f"{f.name or 'еда'}, {food_words(f.kcal, f.protein_g)}"),
             (ExerciseSet, "set", lambda x: f"подход {x.exercise} {T.num(x.weight_kg)}×{x.reps}"),
             (Checkin, "checkin", lambda ch: "оценки " + T.scores_line({k: getattr(ch, k) for k in F.SCORE_FIELDS if getattr(ch, k) is not None})),
         ):
@@ -1641,14 +1694,15 @@ class Coach:
         return self._fix_card(top[1], top[2], top[3])
 
     def _fix_card(self, entity: str, eid: int, desc_: str) -> Reply:
-        example = {"meas": "«вес 85,4» или «талия 91»", "food": "«итог 1850 и 125 белка»",
+        example = {"meas": "«вес 85,4» или «талия 91»", "food": "«итого 1850 и 125 белка»",
+                   "eat": "«итого 1850 и 125 белка» за весь день",
                    "set": "«жим 60×8»", "checkin": "«стресс 6» или «физ 5»"}.get(entity, "верное значение")
         return Reply(f"Последняя запись: {desc_}. Пришли правильное значение, например {example}, "
                      "или удали запись.",
                      [[_btn("Удалить", f"rm:{entity}:{eid}"), _btn("Оставить", "rm:keep")]])
 
     async def _live_row(self, c: Ctx, entity: str, eid: int) -> Any | None:
-        model = {"meas": Measurement, "food": FoodSnapshot, "set": ExerciseSet, "checkin": Checkin}.get(entity)
+        model = {"meas": Measurement, "food": FoodSnapshot, "eat": FoodEntry, "set": ExerciseSet, "checkin": Checkin}.get(entity)
         if model is None:
             return None
         row = await c.s.get(model, eid)
@@ -1663,14 +1717,18 @@ class Coach:
         if entity == "meas":
             return f"{'вес' if row.kind == 'weight' else 'талия'} {T.num(row.value)}"
         if entity == "food":
-            return f"итог еды {T.num(row.kcal)} ккал / {T.num(row.protein_g)} г белка"
+            return "итог по еде " + food_words(row.kcal, row.protein_g)
+        if entity == "eat":
+            return f"{row.name or 'еда'}, {food_words(row.kcal, row.protein_g)}"
         if entity == "set":
             return f"подход {row.exercise} {T.num(row.weight_kg)}×{row.reps}"
         return "оценки " + T.scores_line({k: getattr(row, k) for k in F.SCORE_FIELDS if getattr(row, k) is not None})
 
     async def remove_entity(self, c: Ctx, entity: str, eid: int) -> str:
-        if await self._live_row(c, entity, eid) is None:
+        name = await self._describe_entity(c, entity, eid)
+        if name is None:
             return "Эта запись уже изменена или удалена — ничего не трогал."
+        tail = "Остальные записи без изменений."
         if entity == "meas":
             row = await c.s.get(Measurement, eid)
             if row:
@@ -1678,15 +1736,28 @@ class Coach:
         elif entity == "food":
             row = await c.s.get(FoodSnapshot, eid)
             if row:
-                row.superseded = True
+                row.superseded, row.source = True, "removed"
                 prev = (
                     await c.s.execute(
-                        select(FoodSnapshot).where(FoodSnapshot.local_date == row.local_date, FoodSnapshot.id < eid)
+                        select(FoodSnapshot).where(FoodSnapshot.local_date == row.local_date, FoodSnapshot.id < eid,
+                                                   FoodSnapshot.source != "removed")
                         .order_by(desc(FoodSnapshot.id)).limit(1)
                     )
                 ).scalar_one_or_none()
                 if prev:
                     prev.superseded = False
+                # блюда, которые вошли только в удалённый итог, снова считаются отдельно
+                back = update(FoodEntry).where(FoodEntry.local_date == row.local_date, FoodEntry.included_in_snapshot.is_(True))
+                await c.s.execute((back.where(FoodEntry.created_at > prev.created_at) if prev else back)
+                                  .values(included_in_snapshot=False))
+                await c.s.flush()
+                tail = await self._day_line(c, row.local_date)
+        elif entity == "eat":
+            row = await c.s.get(FoodEntry, eid)
+            if row:
+                row.deleted = True
+                await c.s.flush()
+                tail = await self._day_line(c, row.local_date)
         elif entity == "set":
             row = await c.s.get(ExerciseSet, eid)
             if row:
@@ -1699,7 +1770,7 @@ class Coach:
                     prev = await c.s.get(Checkin, row.supersedes_id)
                     if prev:
                         prev.superseded = False
-        return "Удалил. Остальные записи без изменений."
+        return f"Удалил: {name}. {tail}"
 
     async def export(self, c: Ctx) -> Reply:
         data: dict[str, Any] = {"exported_at": c.now.isoformat()}
@@ -1725,16 +1796,21 @@ class Coach:
 
     # ------------------------------------------------------------------ кнопки
 
-    async def handle_callback(self, s: AsyncSession, data: str, now: datetime | None = None) -> Reply:
+    async def handle_callback(self, s: AsyncSession, data: str, now: datetime | None = None, label: str = "") -> Reply:
+        """label — надпись на кнопке: в истории разговора нажатие выглядит как обычная реплика."""
         c = await self.ctx(s, now)
         parts = (data or "").split(":")
+        silent = parts[0] in SILENT_BUTTONS
+        if label and not silent:
+            await repo.remember_turn(s, "user", f"[кнопка] {label}", c.today)
         try:
-            return await self._route_callback(c, parts)
+            reply = await self._route_callback(c, parts)
         except (IndexError, ValueError, KeyError):
             # Частично применённые изменения не сохраняем: кнопка либо целиком срабатывает, либо нет
             await s.rollback()
             log.info("malformed callback %r", (data or "")[:20])
             return Reply("Кнопка устарела.")
+        return reply if silent else await self._remember(c, reply)
 
     async def _route_callback(self, c: Ctx, parts: list[str]) -> Reply:
         s = c.s
@@ -1848,10 +1924,11 @@ class Coach:
             if len(parts) > 2 and (plan is None or plan.id != int(parts[2])):
                 return Reply("План с тех пор изменился — вот текущий.\n" + (self.plan_text(c, plan) if plan else ""),
                              self.plan_buttons(c, plan) if plan else [])
-            for cm in await F.open_commitments(c.s, c.today):
-                if cm.kind in ("walk", "gym"):
-                    cm.status = "agreed"
-            return await self.finalize(c, Reply("Договорились. Вечером спрошу, как прошло."))
+            deals = [x for x in await F.open_commitments(c.s, c.today) if x.kind in ("walk", "gym")]
+            for cm in deals:
+                cm.status = "agreed"
+            return await self.finalize(c, Reply(f"Договорились: {deals[-1].text}. Завтра утром спрошу, как прошло." if deals
+                                                else "Хорошо, сегодня отдых. Завтра по обычному плану."))
         if action == "later":
             return await self.finalize(c, Reply("Хорошо, решим вечером. Напиши, как будут силы."))
         if action == "change":
@@ -1862,8 +1939,8 @@ class Coach:
         if action == "set":
             mode = parts[2]
             intensity = {"gym": "normal", "gym_short": "short"}.get(mode, "normal")
-            minutes = (plan.payload.get("minutes_available") if plan else None) or (30 if mode == "gym_short" else None)
-            dec = Decision(mode, ["по твоему решению"], minutes=minutes or (15 if mode == "walk" else 60), intensity=intensity)
+            minutes = (plan.payload.get("minutes_available") if plan and mode == "gym" else None) or (30 if mode == "gym_short" else None)
+            dec = Decision(mode, ["по твоему решению"], minutes=minutes or (20 if mode == "walk" else self.default_minutes(c)), intensity=intensity)
             gym = mode.startswith("gym")
             new = await self.save_plan(c, dec, "изменено пользователем", by_user=gym, picked=mode if gym else None, fresh=gym)
             return await self.finalize(c, Reply(self.plan_text(c, new), self.plan_buttons(c, new)))
@@ -1874,7 +1951,7 @@ class Coach:
         if action == "go":
             plan = await F.current_plan(c.s, c.today)
             if plan is None or not plan.mode.startswith("gym"):
-                return await self.handle_text(c.s, "иду в зал", c.now)
+                return await self._by_rules(c, "иду в зал", ["gym_go"])
             return await self.finalize(c, await self._start_session_plan(c, plan))
         if action == "start":
             sess = await F.active_session(c.s, c.today)
@@ -1948,6 +2025,7 @@ class Coach:
         if missing:
             return self._ask_score(missing[0], F.SCORE_FIELDS.index(missing[0]))
         await repo.clear_state(c.s, "survey")
+        await repo.remember_turn(c.s, "user", "[кнопки] " + T.scores_line(cur.scores), c.today)
         dec, note = await self._decide(c, await F.current_plan(c.s, c.today))
         plan = await self.save_plan(c, dec, "оценки")
         state = [f"физическая энергия {cur.scores['physical']}/10"]
@@ -1956,19 +2034,24 @@ class Coach:
         text = (note or "Сегодня " + ", ".join(state) + ".") + " " + self.plan_text(c, plan) + " " + self.nutrition_line(c) + " " + self.sleep_line(c)
         return await self.finalize(c, Reply(text, self.plan_buttons(c, plan), use_model=True))
 
+    def _mark_commitment(self, c: Ctx, cm: Commitment, verdict: str, report: str = "") -> str:
+        """Отметить договорённость и сказать, что именно отмечено."""
+        cm.status = {"done": "done", "partial": "partial"}.get(verdict, "cancelled")
+        cm.report = report[:200] or DONE_WORDS[cm.status]
+        return f"Отметил за {clock.human_date(cm.due_date, c.today)}: {self._deal_name(cm)} — {DONE_WORDS[cm.status]}."
+
+    @staticmethod
+    def _deal_name(cm: Commitment) -> str:
+        return "зал" if cm.kind == "gym" else cm.text
+
     async def _cb_followup(self, c: Ctx, verdict: str, cid: int) -> Reply:
         cm = await c.s.get(Commitment, cid)
         if cm is None:
             return Reply("Кнопка устарела.")
         if cm.status not in ("proposed", "agreed", "no_report"):
-            return Reply("Это уже отмечено.")
-        cm.status = {"done": "done", "partial": "partial", "no": "no_report"}.get(verdict, "no_report")
-        if verdict == "no":
-            cm.status = "cancelled"
-            cm.report = "не получилось"
-            return await self.finalize(c, Reply("Бывает. Без компенсации: сегодня по плану, а если мешает что-то "
-                                                "конкретное — напиши, подберу вариант на 10–15 минут."))
-        return await self.finalize(c, Reply("Отметил. " + ("Отлично!" if verdict == "done" else "Частично — тоже в зачёт.")))
+            return Reply(f"Это уже отмечено: {self._deal_name(cm)} за {clock.human_date(cm.due_date, c.today)} — "
+                         f"{DONE_WORDS.get(cm.status, 'закрыто')}.")
+        return Reply(self._mark_commitment(c, cm, verdict))
 
     async def _cb_settings(self, c: Ctx, parts: list[str]) -> Reply:
         what = parts[1]

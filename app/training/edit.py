@@ -647,7 +647,7 @@ def focus_line(ops: list[dict[str, Any]], session: dict[str, Any]) -> str:
     return f"Тренировка на {_join(names)}."
 
 
-def doubt(a: dict[str, Any], b: dict[str, Any], lim: Limits, minutes: int | None, no_scores: bool) -> str:
+def doubt(a: dict[str, Any], b: dict[str, Any], lim: Limits, minutes: int | None) -> str:
     """Одно сомнение, самое важное. Решение остаётся за владельцем."""
     added = [k for k in b.get("exercises", []) if k not in a.get("exercises", [])]
     knee = [k for k in added if TR.CATALOG[k].knee_load]
@@ -663,8 +663,6 @@ def doubt(a: dict[str, Any], b: dict[str, Any], lim: Limits, minutes: int | None
         return f"Это примерно {need} минут, а есть {minutes}. Не успеешь — пропусти последнее упражнение."
     if more and total > MANY_SETS:
         return f"Всего {total} {plural(total, 'подход', 'подхода', 'подходов')}, это много. Устанешь — последние пропусти."
-    if more and no_scores:
-        return "Оценок сегодня ещё нет, поэтому сверься с собой после разминки."
     return ""
 
 
@@ -680,6 +678,35 @@ def recent_line(groups: set[str], exercises: list[str]) -> str:
 
 
 # --- Помощь модели ---------------------------------------------------------------------
+def ops_from_action(a: dict[str, Any]) -> list[dict[str, Any]]:
+    """Просьба о тренировке, разобранная моделью в разговоре, → операции. Незнакомое отбрасываем."""
+    def many(name: str, known: Any) -> list[str]:
+        v = a.get(name)
+        return list(dict.fromkeys(x for x in v if isinstance(x, str) and x in known))[:MAX_EXERCISES] \
+            if isinstance(v, list) else []
+
+    def number(name: str, low: int, high: int) -> int | None:
+        v = a.get(name)
+        ok = isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high
+        return int(v) if ok else None
+
+    ops: list[dict[str, Any]] = []
+    if groups := many("focus", TR.POOL):
+        ops.append({"op": "focus", "groups": groups})
+    for kind, name in (("rm", "remove"), ("add", "add")):
+        ops += [{"op": kind, "keys": [k], "groups": [], "word": TR.CATALOG[k].name} for k in many(name, TR.CATALOG)]
+    if n := number("exercises_count", 1, MAX_EXERCISES):
+        ops.append({"op": "count", "n": n})
+    if n := number("sets", 1, MAX_SETS):
+        ops.append({"op": "sets", "n": n})
+    m = re.fullmatch(r"(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?", str(a.get("reps") or "").strip())
+    if m and 1 <= int(m[1]) <= MAX_REPS and (not m[2] or int(m[1]) < int(m[2]) <= MAX_REPS):
+        ops.append({"op": "reps", "v": f"{int(m[1])}–{int(m[2])}" if m[2] else str(int(m[1]))})
+    if n := number("rest_s", 20, 300):
+        ops.append({"op": "rest", "v": n})
+    return ops
+
+
 def extract_schema() -> dict[str, Any]:
     keys = {"type": "array", "items": {"type": "string", "enum": sorted(TR.CATALOG)}}
     return {

@@ -115,7 +115,8 @@ _FOOD_LABEL = r"ккал|бел(?:ок|ка|ки|ков)|жир(?:ы|а|ов)?|�
 _FOOD_KEYS = {"к": "kcal", "б": "protein_g", "ж": "fat_g", "у": "carbs_g"}
 _FOOD = re.compile(
     rf"\bб\s*/\s*ж\s*/\s*у\b{_SEP}(?P<p>{_NUM})\s*/\s*(?P<f>{_NUM})\s*/\s*(?P<c>{_NUM}){_END}"
-    rf"|\b(?P<context>ккал|съел|пока|уже|итого|за день)\b{_SEP}"
+    rf"|{_START}(?P<bare>[0-9]{{3,5}})(?:\s*/\s*| и )(?P<bareprot>{_NUM})\s*(?:г\s*)?бел(?:ок|ка|ки|ков)\b"
+    rf"|\b(?P<context>ккал|съел|пока|уже|итог|итого|за день)\b{_SEP}"
     rf"(?P<kcal>{_NUM})(?:\s*/\s*| и )(?P<protein>{_NUM}){_END}(?!\s*/)"
     rf"|{_START}(?P<k>{_NUM})\s*/\s*(?P<prot>{_NUM})\s*ккал\b"
     rf"|{_START}(?P<amount>{_NUM})\s*(?:г\s*)?(?P<after>{_FOOD_LABEL})\b"
@@ -135,6 +136,8 @@ def parse_food_total(text: str) -> FoodTotal | None:
                 fat_g=_decimal(match["f"]),
                 carbs_g=_decimal(match["c"]),
             )
+        elif match["bare"]:  # «1250 и 70 белка»
+            values.update(kcal=_decimal(match["bare"]), protein_g=_decimal(match["bareprot"]))
         elif match["kcal"] or match["k"]:
             if match["context"] == "уже" and re.search(
                 r"\b(?:силы?|по силам|энергия) $", text[:match.start()]

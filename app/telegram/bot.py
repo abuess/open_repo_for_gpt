@@ -26,6 +26,7 @@ from aiogram.types import (
     TelegramObject,
     Update,
 )
+from aiogram.utils.chat_action import ChatActionSender
 from sqlalchemy.dialects.postgresql import insert
 
 from app.coach.service import MENU, Coach, Reply
@@ -99,8 +100,20 @@ async def send_reply(bot: Bot, chat_id: int, reply: Reply, reply_to: int | None 
     return first_id
 
 
+def button_label(cb: CallbackQuery) -> str:
+    """Надпись на нажатой кнопке."""
+    markup = getattr(cb.message, "reply_markup", None)
+    for row in getattr(markup, "inline_keyboard", None) or []:
+        for b in row:
+            if b.callback_data == cb.data:
+                return b.text
+    return ""
+
+
 def build_dispatcher(coach: Coach, owner_id: int) -> Dispatcher:
     dp = Dispatcher()
+    # Два сообщения подряд aiogram обрабатывает одновременно, и второе не видело бы первого. Отвечаем по очереди.
+    turn = asyncio.Lock()
     router = Router()
     mw = OwnerOnly(owner_id)
     router.message.outer_middleware(mw)
@@ -117,36 +130,38 @@ def build_dispatcher(coach: Coach, owner_id: int) -> Dispatcher:
     @router.message(F.text)
     async def on_text(message: Message, event_update: Update, bot: Bot) -> None:
         sent_at = clock.to_local(message.date) if message.date else clock.now()
-        async with session_scope() as s:
-            if not await _claim(s, event_update.update_id):
-                return
-            reply_to = message.reply_to_message.message_id if message.reply_to_message else None
-            reply = await coach.handle_text(s, message.text or "", now=sent_at, reply_to=reply_to)
-        mid = await send_reply(bot, message.chat.id, reply)
-        if mid and reply.link:
+        src = message.reply_to_message
+        async with turn, ChatActionSender.typing(bot=bot, chat_id=message.chat.id):
             async with session_scope() as s:
-                entity, eid, d = reply.link
-                await repo.link_message(s, mid, entity, eid, d)
+                if not await _claim(s, event_update.update_id):
+                    return
+                reply = await coach.handle_text(s, message.text or "", now=sent_at, reply_to=src.message_id if src else None,
+                                                reply_text=(src.text or src.caption or "") if src else "")
+            mid = await send_reply(bot, message.chat.id, reply)
+            if mid and reply.link:
+                async with session_scope() as s:
+                    entity, eid, d = reply.link
+                    await repo.link_message(s, mid, entity, eid, d)
 
     @router.message(F.photo)
     async def on_photo(message: Message, event_update: Update, bot: Bot) -> None:
         sent_at = clock.to_local(message.date) if message.date else clock.now()
-        async with session_scope() as s:
-            if not await _claim(s, event_update.update_id):
-                return
-        # Самый крупный вариант, но не больше лимита модели. Фото живёт только в памяти этого вызова.
-        sizes = [p for p in (message.photo or []) if not p.file_size or p.file_size <= MAX_IMAGE_BYTES]
-        image = b""
-        if sizes:
-            try:
-                await bot.send_chat_action(message.chat.id, "typing")
-                buf = await bot.download(sizes[-1], destination=io.BytesIO())
-                image = buf.getvalue() if buf is not None else b""
-            except Exception:
-                log.warning("photo download failed", exc_info=True)
-        async with session_scope() as s:
-            reply = await coach.photo(s, image, message.caption or "", "image/jpeg", now=sent_at)
-        await send_reply(bot, message.chat.id, reply)
+        async with turn, ChatActionSender.typing(bot=bot, chat_id=message.chat.id):
+            async with session_scope() as s:
+                if not await _claim(s, event_update.update_id):
+                    return
+            # Самый крупный вариант, но не больше лимита модели. Фото живёт только в памяти этого вызова.
+            sizes = [p for p in (message.photo or []) if not p.file_size or p.file_size <= MAX_IMAGE_BYTES]
+            image = b""
+            if sizes:
+                try:
+                    buf = await bot.download(sizes[-1], destination=io.BytesIO())
+                    image = buf.getvalue() if buf is not None else b""
+                except Exception:
+                    log.warning("photo download failed", exc_info=True)
+            async with session_scope() as s:
+                reply = await coach.photo(s, image, message.caption or "", "image/jpeg", now=sent_at)
+            await send_reply(bot, message.chat.id, reply)
 
     @router.message(F.voice | F.audio | F.video_note)
     async def on_voice(message: Message, event_update: Update, bot: Bot) -> None:
@@ -158,18 +173,21 @@ def build_dispatcher(coach: Coach, owner_id: int) -> Dispatcher:
     @router.callback_query()
     async def on_callback(cb: CallbackQuery, event_update: Update, bot: Bot) -> None:
         now = clock.now()
-        async with session_scope() as s:
-            if not await _claim(s, event_update.update_id):
-                await cb.answer()
-                return
-            reply = await coach.handle_callback(s, cb.data or "", now=now)
-        await cb.answer()
-        if cb.message is not None:
-            mid = await send_reply(bot, cb.message.chat.id, reply)
-            if mid and reply.link:
-                async with session_scope() as s:
-                    entity, eid, d = reply.link
-                    await repo.link_message(s, mid, entity, eid, d)
+        try:
+            await cb.answer()  # сразу: иначе кнопка «крутится», пока ждём очереди или модель
+        except Exception:  # noqa: BLE001
+            log.warning("callback answer failed", exc_info=True)
+        async with turn:
+            async with session_scope() as s:
+                if not await _claim(s, event_update.update_id):
+                    return
+                reply = await coach.handle_callback(s, cb.data or "", now=now, label=button_label(cb))
+            if cb.message is not None:
+                mid = await send_reply(bot, cb.message.chat.id, reply)
+                if mid and reply.link:
+                    async with session_scope() as s:
+                        entity, eid, d = reply.link
+                        await repo.link_message(s, mid, entity, eid, d)
 
     dp.include_router(router)
 

@@ -22,7 +22,7 @@ from app.domain import clock
 from app.jobs.scheduler import Jobs
 from app.storage import bootstrap
 from app.storage.db import session_scope
-from app.telegram.bot import build_dispatcher, send_reply
+from app.telegram.bot import build_dispatcher, inline, send_reply
 
 OWNER_ID = 424242
 STRANGER_ID = 777
@@ -170,7 +170,7 @@ class Sim:
         start = len(self.outbox_log)
         cb = CallbackQuery(id=str(next(self.ids)), from_user=self._user(uid), chat_instance="sim", data=data,
                            message=Message(message_id=out.message_id, date=out.at or self.now,
-                                           chat=Chat(id=uid, type="private"), text=out.text))
+                                           chat=Chat(id=uid, type="private"), text=out.text, reply_markup=inline(out.buttons)))
         upd = Update(update_id=update_id if update_id is not None else next(self.update_ids), callback_query=cb)
         await self.dp.feed_update(self.bot, upd)
         return self.outbox_log[start:]

@@ -318,14 +318,29 @@ async def test_describe_photo_rejects_oversized_image():
     assert client.requests == []
 
 
-async def test_answer_mode_has_its_own_rules():
-    client = FakeClient(text="Твои 90 минут учёл.")
-    p = SiwcProvider(client, "m", MemoryBudget(10))
-    kw = {"instructions": "Начинай с плана на день.", "facts": {}, "draft": "Ответь.", "history": [("user", "есть 90 минут")]}
-    assert await p.phrase(**kw, answer=True) == "Твои 90 минут учёл."  # число из самой переписки
-    assert "не утренняя сводка" in client.requests[-1]["instructions"]
-    assert "Перепиши черновик" not in str(client.requests[-1])
-    assert await p.phrase(**kw) is None  # черновик переписываем строго по его числам
+def chat_args(**kw):
+    return {"instructions": "Ты тренер.", "facts": {"еда_сегодня": "нет"}, "action_schema": {"type": "object"},
+            "history": [("note", "Переписка за вчера:"), ("coach", "Сколько съел?"), ("user", "50 г сушек")], **kw}
+
+
+async def test_chat_returns_text_and_actions():
+    args = {"reply": "Сушки — **почти** одни углеводы.", "actions": [{"type": "food_add", "kcal": 190}, "мусор"]}
+    client = FakeClient(calls=[{"name": "answer", "arguments": json.dumps(args, ensure_ascii=False)}])
+    r = await SiwcProvider(client, "m", MemoryBudget(10)).chat(**chat_args())
+    assert r.text == "Сушки — почти одни углеводы." and r.actions == [{"type": "food_add", "kcal": 190}]
+    req = client.requests[-1]
+    assert [i["role"] for i in req["input"]] == ["developer", "developer", "assistant", "user"]
+    assert req["tools"][0]["name"] == "answer" and "Не жалей" in req["instructions"]
+
+
+async def test_chat_survives_plain_text_and_broken_arguments():
+    p = SiwcProvider(FakeClient(text="Просто ответ."), "m", MemoryBudget(10))
+    r = await p.chat(**chat_args())
+    assert r.text == "Просто ответ." and r.actions == []
+    p = SiwcProvider(FakeClient(calls=[{"name": "answer", "arguments": "{oops"}]), "m", MemoryBudget(10))
+    assert await p.chat(**chat_args()) is None
+    for rules in (RulesOnly(), PaidApiProvider()):
+        assert await rules.chat(**chat_args()) is None
 
 
 def test_markdown_bold_is_removed():
